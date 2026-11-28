@@ -1044,3 +1044,82 @@ class WindowsFieldReportTest(Fixtures):
         self.assertTrue(any("cannot run shell commands" in warning for warning in warnings))
         plan["workers"][0]["task"] = "Review the attached diff file and list the risks."
         self.assertFalse(any("cannot run shell commands" in warning for warning in orchestrate.plan_warnings(plan)))
+
+
+class AntigravityCommandsTest(Fixtures):
+    def build_agy(self, **extra):
+        worker = {"id": "w", "provider": "agy", "mode": "write", "model": None, "effort": None, "resume": None,
+                  "mcp": False, "task": "Do the unit.", **extra}
+        help_text = "--output-format --mode --print-timeout --add-dir --settings --disable-slash-commands"
+        with mock.patch.object(orchestrate, "resolve_executable", lambda name: name), \
+                mock.patch.object(orchestrate, "launch_command", lambda executable: [executable]), \
+                mock.patch.object(orchestrate, "command_help", lambda *args: help_text):
+            return orchestrate.build_invocation(worker, self.root, self.root, {}, None, 60)[0]
+
+    def test_allowed_commands_reach_agy_settings_and_the_brief(self):
+        args = self.build_agy(allowCommands=["php artisan test --filter InvoiceTest"])
+        settings = Path(args[args.index("--settings") + 1])
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8")),
+                         {"permissions": {"allow": ["command(php artisan test --filter InvoiceTest)"]}})
+        self.assertIn("- php artisan test --filter InvoiceTest", args[-1])
+        self.assertNotIn("--settings", self.build_agy())
+        self.assertNotIn("--settings", self.build_agy(mode="read-only", allowCommands=["php -v"]))
+
+    def test_command_line_quotes_only_what_needs_it(self):
+        self.assertEqual(orchestrate.command_line(["php", "artisan", "test", "--filter", "A|B"]),
+                         'php artisan test --filter "A|B"')
+
+    def test_dry_run_warns_for_agy_writer_that_needs_programs_but_may_run_none(self):
+        repo = self.make_repo()
+        base = {"id": "fix", "provider": "agy", "mode": "write", "isolate": True, "cwd": str(repo),
+                "task": "Fix the parser.", "requires": ["php"]}
+        path = self.write_plan("agy", {"version": 1, "workers": [base]})
+        warnings = json.loads(self.call("dry-run", path, "--policy", self.policy)[1])["warnings"]
+        self.assertTrue(any("allowCommands" in warning for warning in warnings))
+        path = self.write_plan("agy-ok", {"version": 1, "workers": [
+            {**base, "acceptance": {"command": "php", "args": ["artisan", "test"]}}]})
+        warnings = json.loads(self.call("dry-run", path, "--policy", self.policy)[1])["warnings"]
+        self.assertFalse(any("allowCommands" in warning for warning in warnings))
+
+    def test_checkout_changed_sees_edits_and_new_files(self):
+        repo = self.make_repo()
+        self.assertFalse(orchestrate.checkout_changed(repo))
+        (repo / "new.php").write_text("<?php\n", encoding="utf-8")
+        self.assertTrue(orchestrate.checkout_changed(repo))
+
+
+class AgyDeniedWithEditsTest(Fixtures):
+    def run_agy(self, writes, acceptance=None, name="agy"):
+        repo = self.root / f"repo-{name}"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        git(repo, "add", "README.md")
+        git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "init")
+        fake = self.root / f"agy_fake_{name}.py"
+        fake.write_text(
+            "import json, pathlib, sys\n"
+            f"for name in {writes!r}:\n"
+            "    pathlib.Path(name).write_text('changed\\n')\n"
+            "print(json.dumps({'status': 'SUCCESS', 'response': '', 'denied_actions': [{'action': 'php -v'}]}))\n",
+            encoding="utf-8")
+        worker = {"id": "agy", "provider": "agy", "mode": "write", "isolate": True, "cwd": str(repo), "task": "Fix it."}
+        if acceptance:
+            worker["acceptance"] = acceptance
+        path = self.write_plan(name, {"version": 1, "workers": [worker]})
+
+        def invocation(worker, cwd, worker_dir, *args, **kwargs):
+            return [sys.executable, str(fake)], False, "json", worker_dir / "result.md"
+
+        with mock.patch.object(orchestrate, "build_invocation", invocation):
+            code, out, err = self.call("run", path, "--run-dir", self.root / f"run-{name}", "--policy", self.policy)
+        return code, json.loads(out)["workers"][0]
+
+    def test_denied_command_with_edits_lets_acceptance_decide(self):
+        code, outcome = self.run_agy(["fix.txt"], {"command": sys.executable, "args": ["-c", "raise SystemExit(0)"]})
+        self.assertEqual(code, 0)
+        self.assertEqual(outcome["status"], "succeeded")
+        self.assertTrue(outcome["acceptance"]["passed"])
+        self.assertEqual(outcome["permissionDenials"], ["php -v"])
+        code, outcome = self.run_agy([], {"command": sys.executable, "args": ["-c", "raise SystemExit(0)"]}, name="none")
+        self.assertEqual((code, outcome["failureKind"]), (1, "permission_denied"))

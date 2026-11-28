@@ -2186,6 +2186,11 @@ def validate_path_guard(item: Dict[str, Any], worker_id: str, mode: str, isolate
         pattern for pattern in allowed or [] if not any(char in pattern for char in "*?["))}
 
 
+def command_line(parts: Sequence[str]) -> str:
+    """The exact string an agent types for a command; agy permission rules match it literally."""
+    return " ".join(f'"{part}"' if re.search(r'[\s|&<>^%!;]', part) or not part else part for part in parts)
+
+
 def validate_acceptance(raw: Any, worker_id: str, mode: str) -> Optional[Dict[str, Any]]:
     if raw is None:
         return None
@@ -2340,6 +2345,7 @@ def validate_plan(
             "forbiddenPaths",
             "acceptance",
             "requires",
+            "allowCommands",
         }
         if unknown:
             raise PlanError(
@@ -2389,6 +2395,13 @@ def validate_plan(
         if not isinstance(requires, list) or not all(
                 isinstance(tool, str) and SAFE_NAME_PATTERN.fullmatch(tool) and not tool.startswith("-") for tool in requires):
             raise PlanError(f"worker {worker_id}.requires must be an array of program names such as php or npm")
+        allow_commands = item.get("allowCommands")
+        if allow_commands is not None and (not isinstance(allow_commands, list) or not all(
+                isinstance(command, str) and command.strip() and "\n" not in command and len(command) <= 500
+                for command in allow_commands)):
+            raise PlanError(f"worker {worker_id}.allowCommands must be an array of single-line command strings")
+        if allow_commands is None:
+            allow_commands = [command_line([acceptance["command"], *acceptance["args"]])] if acceptance else []
         model = optional_name(item.get("model"), f"worker {worker_id}.model")
         effort = optional_name(item.get("effort"), f"worker {worker_id}.effort")
         tier = item.get("tier", "standard")
@@ -2435,6 +2448,7 @@ def validate_plan(
             "pathGuard": path_guard,
             "acceptance": acceptance,
             "requires": requires,
+            "allowCommands": [command.strip() for command in allow_commands],
             "task": task,
             "trust": copy.deepcopy(policy["trust"]),
         }
@@ -2963,7 +2977,16 @@ def build_invocation(
             args += ["--effort", effort]
         if resume:
             args += ["--conversation", resume]
-        args.append(f"--print={worker['task']}")
+        task = worker["task"]
+        allowed = worker.get("allowCommands") or []
+        if mode == "write" and allowed and "--settings" in help_text:
+            # Headless accept-edits denies every shell command; agy allows only exact command strings.
+            settings_path = worker_dir / "agy-settings.json"
+            atomic_write_json(settings_path, {"permissions": {"allow": [f"command({command})" for command in allowed]}})
+            args += ["--settings", str(settings_path)]
+            task += ("\n\nShell commands allowed here, typed exactly as written and nothing else:\n"
+                     + "\n".join(f"- {command}" for command in allowed))
+        args.append(f"--print={task}")
         return args, False, "json", result_path
 
     if provider == "kimi":
@@ -3550,6 +3573,13 @@ def capture_diff(cwd: Path, worker_dir: Path, isolated: bool) -> Tuple[Optional[
     diff_path = worker_dir / "diff.patch"
     diff_path.write_bytes(patch)
     return diff_path, None
+
+
+def checkout_changed(cwd: Path) -> bool:
+    try:
+        return bool(run_git(cwd, ["status", "--porcelain", "--untracked-files=all"], timeout=60).strip())
+    except PlanError:
+        return False
 
 
 def checkout_root(cwd: Path) -> Optional[Path]:
@@ -4198,6 +4228,10 @@ def run_worker(
         if ended == "stopped":
             status, error, kind, reset_hint = "stopped", "stopped on request", "stopped", None
         scope_violations = acceptance = None
+        if (worker["provider"] == "agy" and worker["mode"] == "write" and status == "failed"
+                and kind == "permission_denied" and ended is None and checkout_changed(cwd)):
+            # agy refused a shell command but still edited files: the runner's own checks decide.
+            status, kind, error = "succeeded", None, None
         if guard and guard_root is not None and guard_before is not None:
             guard_after = checkout_snapshot(guard_root, ignore=[run_dir])
             if guard_after is None:
@@ -5218,10 +5252,11 @@ def hook_output(stdin_text: str) -> str:
         if mode.get("goal") == "passive":
             output = passive_hook(event, cwd, mode, now)
             if event_name == "UserPromptSubmit":
-                guidance = lead_quota_guidance(session_quota(event, cwd, now)[0], load_policy(default_policy_path()),
-                                               available_builtin_providers())
-                if guidance and guidance not in output:
-                    output = (output.rstrip("\n") + "\n" if output else "") + guidance + "\n"
+                usage, installed = session_quota(event, cwd, now)[0], available_builtin_providers()
+                for guidance in (lead_quota_guidance(usage, load_policy(default_policy_path()), installed),
+                                 exhausted_provider_guidance(usage, playbook_settings()["passive"]["prefer"], installed)):
+                    if guidance and guidance not in output:
+                        output = (output.rstrip("\n") + "\n" if output else "") + guidance + "\n"
             return output
         if event_name != "UserPromptSubmit":
             return ""
@@ -5229,9 +5264,11 @@ def hook_output(stdin_text: str) -> str:
         if mode.get("goal") != "freestyle":
             usage = session_quota(event, cwd, now)[0]
             text += " Quota: " + quota_lines(usage)
-            guidance = lead_quota_guidance(usage, load_policy(default_policy_path()), available_builtin_providers())
-            if guidance:
-                text += " " + guidance
+            installed = available_builtin_providers()
+            for guidance in (lead_quota_guidance(usage, load_policy(default_policy_path()), installed),
+                             exhausted_provider_guidance(usage, playbook_settings()["passive"]["prefer"], installed)):
+                if guidance:
+                    text += " " + guidance
         return text + "\n"
     except Exception:  # A hook must never block the user's prompt.
         return ""
@@ -5344,6 +5381,29 @@ def providers_with_room(usage: Dict[str, Any], installed: Sequence[str]) -> Tupl
         elif not reading["low"] and not reading["blocked"]:
             room.append(provider)
     return room, unknown
+
+
+def exhausted_provider_guidance(usage: Dict[str, Any], prefer: Sequence[str], installed: Sequence[str]) -> str:
+    """When a preferred worker provider is out of room, name the next one instead of waiting for its reset."""
+    room, _ = providers_with_room(usage, installed)
+    lines = []
+    for provider in prefer:
+        reading = usage["providers"].get(provider)
+        if provider == "claude" or provider not in installed or not reading or reading["missing"] or reading["stale"]:
+            continue
+        if not (reading["low"] or reading["blocked"]):
+            continue
+        windows = reading["windows"]
+        worst = max((name for name in MAIN_QUOTA_WINDOWS if name in windows), key=lambda name: windows[name]["usedPercent"])
+        stamp = timestamp(windows[worst]["resetsAt"])
+        when = stamp.astimezone().strftime(" (resets %H:%M)") if stamp else ""
+        others = [other for other in room if other != provider]
+        label = PASSIVE_PROVIDER_LABELS.get(provider, provider)
+        if others:
+            names = ", ".join(PASSIVE_PROVIDER_LABELS.get(other, other) for other in others)
+            lines.append(f"Alethe: {label} {worst} is at {windows[worst]['usedPercent']:g}%{when}; send its pending "
+                         f"units to {names} now instead of waiting for the reset.")
+    return " ".join(lines)
 
 
 def lead_quota_guidance(usage: Dict[str, Any], policy: Dict[str, Any], installed: Sequence[str]) -> str:
@@ -5502,6 +5562,11 @@ def plan_warnings(plan: Dict[str, Any]) -> List[str]:
         )
     for worker in workers:
         name = worker["id"]
+        if (worker["provider"] == "agy" and worker["mode"] == "write" and worker.get("requires")
+                and not worker.get("allowCommands")):
+            warnings.append(f"{name}: agy runs headless with every shell command denied; list the exact commands it "
+                            "needs in allowCommands (or set acceptance) so it can run "
+                            + ", ".join(worker["requires"]))
         if worker["provider"] == "agy" and worker["mode"] == "read-only" and AGY_COMMAND_REQUEST.search(task_text(worker)):
             warnings.append(f"{name}: a read-only agy worker cannot run shell commands; give it the output as a file "
                             "or use Codex or Claude")
