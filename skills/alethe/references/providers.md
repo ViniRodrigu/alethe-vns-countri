@@ -71,6 +71,18 @@ runner keeps slash expansion enabled in plan mode because agy 1.4.9 ignores `--m
 it. Denied actions appear as `permissionDenials`; an empty denied response is a permission failure.
 Use Codex or Claude when a read-only unit needs shell commands.
 
+### Antigravity shell commands
+
+Headless `agy --mode accept-edits` denies every shell command. agy 1.5.18 accepts
+`--settings <file>` with `{"permissions":{"allow":["command(<exact command>)"]}}`, and each rule
+matches one exact command string, without wildcards. For an agy `mode: write` worker, the runner
+writes that file from `allowCommands` and passes `--settings`, and the brief lists the commands to
+type exactly. `allowCommands` defaults to the worker's `acceptance` command, so a worker with
+`acceptance: {"command": "php", "args": ["artisan", "test", "--filter", "InvoiceTest"]}` may run
+`php artisan test --filter InvoiceTest` and nothing else. When agy refuses a command but still
+edited files, the runner's own checks decide the outcome; `permission_denied` remains only when
+nothing changed. A dry run warns for an agy writer with `requires` and no allowed command.
+
 ### Antigravity models
 
 The runner finds `agy` on `PATH` or, when the installer left PATH alone, in

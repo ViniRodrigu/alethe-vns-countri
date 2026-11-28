@@ -3,6 +3,15 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 30
+
+- Antigravity writers can run the shell commands they need: `allowCommands` (default: the
+  acceptance command) becomes an agy `--settings` allow list of exact commands, listed in the
+  brief. A denied command with edits present lets the runner's checks decide.
+- Dry runs warn for an agy writer with `requires` and no allowed command.
+- When a preferred worker provider's window is exhausted, the hook names the next provider with
+  room instead of leaving the lead to wait for the reset.
+
 ## 29
 
 - While Claude is past `quota.criticalThreshold`, each prompt in passive and `on` modes says so,

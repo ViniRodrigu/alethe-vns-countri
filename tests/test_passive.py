@@ -784,3 +784,25 @@ class LeadQuotaGuardTest(unittest.TestCase):
         output = self.pre_tool()
         self.assertNotIn("permissionDecision", output)
         self.assertNotIn("Claude 5h is at", self.hook())
+
+
+class ExhaustedProviderTest(unittest.TestCase):
+    call, mode, hook, save_quota = PassiveTest.call, PassiveTest.mode, PassiveTest.hook, PassiveTest.save_quota
+
+    def setUp(self):
+        PassiveTest.setUp(self)
+        installed = mock.patch.object(r, "available_builtin_providers", return_value=["codex", "claude", "agy"])
+        installed.start()
+        self.addCleanup(installed.stop)
+        self.save_quota(percent=10, provider="claude")
+        self.save_quota(percent=100, provider="codex")
+        self.save_quota(percent=4, provider="agy")
+
+    def test_an_exhausted_codex_window_points_to_the_next_provider(self):
+        for goal in ("passive", "balanced"):
+            with self.subTest(goal=goal):
+                self.mode("on", "--goal", goal)
+                output = self.hook(session=goal)
+                self.assertIn("Codex 5h is at 100%", output)
+                self.assertIn("send its pending units to Antigravity now instead of waiting", output)
+                self.assertNotIn("Claude 5h is at", output)
