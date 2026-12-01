@@ -3,7 +3,7 @@ name: alethe
 description: Orchestrate bounded Codex, Claude Code, Agy, Kimi, or custom CLI workers to finish work with the least lead context and provider usage, following playbooks such as plan big, execute small. Use when the user asks to orchestrate, delegate, compare agents, conserve agent tokens or quota, recover a worker, report what an orchestration did and cost, or work without MCP or Python, when the user types /alethe or a short command such as "alethe report" or "alethe stop", and when they want it on from now on, at any point of a task and alongside other skills. Also use it proactively, without being asked, when a request is large enough to split into bounded independent units, such as a multi-file refactor, a migration, an audit or research across many files. Default passive mode watches session spend and quota and delegates cheaper bounded units; spend reports the lead session. Keep small work with the lead.
 argument-hint: "[task or standing instruction] | on | off | passive | spend | save | max | freestyle | careful | report | status | usage | models | editor | list | stop | clean | skip <phase> | switch <playbook> | freeform | budget <limit> | mark <worker> <used|partial|discarded> | setup | help"
 metadata:
-  version: "30"
+  version: "31"
 ---
 
 # Orchestrate CLI workers
@@ -56,7 +56,9 @@ Translate loose configuration requests into actions:
 | "where were we", or after the conversation was compacted | `status` before anything else |
 | "back to defaults" | confirm, then `policy reset` |
 | "change the playbooks" or roles per phase | `playbook --init`, then edit the copy it prints; the UI exports the same file |
-| "use savings" or "go aggressive" as an ongoing preference | confirm, then set `profile` in the playbooks copy |
+| "use savings" or "go aggressive" as an ongoing preference | confirm, then `profile savings` / `profile aggressive` (`profile` alone shows them) |
+| "reviews on Codex", "scouts on Antigravity": which AI does which role | confirm, then edit `roles` in the playbooks copy (or under a profile to tie it to that profile); give workers `role` and `provider: auto` |
+| "never stop when a quota runs out" | confirm, then `policy set --provider-switch automatic` |
 | "what did it do", "how much did it cost" | `report`; no confirmation needed |
 
 ## Short commands
@@ -209,8 +211,14 @@ file for editing or onboarding only. See [references/playbooks.md](references/pl
 
 ## Watch the quota
 
-Never let a provider run out, under every goal, profile and runner strategy, asked or not. Before
-every wave:
+Never let a provider run out, under every goal, profile and runner strategy, asked or not. With
+`providerSwitch: automatic`, the runner does this itself: before a wave it moves a unit whose
+provider is at `quota.criticalThreshold` to the next provider with room (role order first, then
+`providerOrder`), keeping its tier; at `quota.stopAt` it also accepts a provider whose quota is
+unknown rather than stop. A unit that hits its usage limit mid-run is run again on the next
+provider; the first attempt stays in `workers/<id>.attempt-N-<provider>` and the outcome lists
+`failover`. Units with `resume` or `claudeSkills` never move. Tell the user in one line when a unit
+moved. Before every wave:
 
 1. Run `scripts/orchestrate.py usage`. Codex readings come from its session files, Claude readings
    from each Claude worker's `rate_limit_event`, and Antigravity (`agy`) readings from `agy -p /usage`.
@@ -374,8 +382,11 @@ For any write worker the lead will not fully review, set these on the worker in 
 
 - `requires`: programs the unit needs, such as `["php"]`. A missing one fails the unit with
   `failureKind: environment` before it starts.
-- `allowCommands`: for Antigravity writers, the exact shell commands it may run headless
-  (defaults to the `acceptance` command); see [providers.md](references/providers.md#antigravity-shell-commands).
+- `allowCommands`: for Antigravity writers, the exact shell commands it may run headless. Leave
+  it out to give the project's usual checks, detected from its manifests; the `acceptance`
+  command is always added. Write file paths with `/`; see [providers.md](references/providers.md#antigravity-shell-commands).
+- `role`: the playbook phase role (`scout`, `builder`, `reviewer`...). With `provider: auto`, the
+  playbooks `roles` map picks the provider for that role, and quota failover follows it.
 
 These checks run before the lead reads the diff, so a failed unit costs no review.
 

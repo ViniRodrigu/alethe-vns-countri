@@ -43,6 +43,7 @@ the next plan. The page is one offline file and reads the YAML itself, so it nee
 | `budget.warnAt` | Percent of the plan budget that counts as low |
 | `budget.whenLow` | `finish-and-report`, `downgrade-tier` or `stop` |
 | `passive` | Optional passive-mode checks and routing preferences; defaults below |
+| `roles` | Optional; which providers take each role, in order, for example `{ reviewer: [codex, claude] }` |
 | `profile` | The active profile |
 | `profiles` | Named sets of overrides, usually `base`, `savings` and `aggressive` |
 | `pickOrder` | Which playbook to pick for which kind of task, checked top to bottom |
@@ -92,16 +93,34 @@ reconfigure a route; Alethe does that.
 
 ## Profiles
 
-The active profile changes three things and leaves the playbooks alone:
+The active profile changes four things and leaves the playbooks alone:
 
 | Field | Effect |
 |---|---|
 | `order` | Replaces the order of `providers`; providers it leaves out are tried last |
 | `quota` | Overrides those `quota` fields |
 | `tiers` | Overrides the model and effort of the tier and provider entries it names |
+| `roles` | Overrides the providers of the roles it names |
 
-`base` usually has no overrides. Switch profiles by changing `profile`, after confirming when it is
-an ongoing change rather than one run. All three tiers (`cheap`, `standard`, `strong`) resolve from
+`base` usually has no overrides. Switch profiles with `orchestrate.py profile <name>` (it creates
+the user copy when there is none and edits only the `profile:` line), after confirming when it is
+an ongoing change rather than one run. `profile` alone lists them with the resolved tiers and roles.
+
+## Roles
+
+`roles` remaps which AI takes which role without touching the phases:
+
+```yaml
+roles:
+  planner: [claude]
+  reviewer: [codex, claude]
+  scout: [agy, codex]
+  builder: [codex, agy]
+```
+
+A plan worker with `role: reviewer` and `provider: auto` runs on the first listed provider that is
+installed, not conserved and can run its mode; the profile order follows. An explicit `provider`
+still wins. With `providerSwitch: automatic`, quota failover tries the role's list first too. All three tiers (`cheap`, `standard`, `strong`) resolve from
 `tiers` plus the active profile's overrides. Deprecated `policy.modelTiers` overrides still win
 when set; `policy set --cheap-model` is a legacy path, not where onboarding writes new tiers.
 

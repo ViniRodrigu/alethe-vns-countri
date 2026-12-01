@@ -138,13 +138,26 @@ def check_profiles(problems, data, providers):
     if data.get("profile", "base") not in profiles:
         problems.append(f"profile {data.get('profile')!r} is not in profiles")
     for key, profile in profiles.items():
-        if set(profile) - {"name", "summary", "order", "quota", "tiers"} or not profile.get("name") or not profile.get("summary"):
+        if set(profile) - {"name", "summary", "order", "quota", "tiers", "roles"} or not profile.get("name") or not profile.get("summary"):
             problems.append(f"profiles.{key}: keys {sorted(profile)}")
         if "order" in profile and (set(profile["order"]) != set(providers) or len(profile["order"]) != len(providers)):
             problems.append(f"profiles.{key}.order must list every provider once")
         check_quota(problems, profile.get("quota", {}), providers, f"profiles.{key}.quota", partial=True)
         check_tiers(problems, profile.get("tiers"), providers, f"profiles.{key}.tiers")
+        check_roles(problems, profile.get("roles"), providers, f"profiles.{key}.roles")
     return profiles
+
+
+def check_roles(problems, roles, providers, label="roles"):
+    if roles is None:
+        return
+    if not isinstance(roles, dict):
+        problems.append(f"{label} must be a mapping")
+        return
+    for role, order in roles.items():
+        if (not isinstance(order, list) or not order or len(set(order)) != len(order)
+                or any(provider not in providers for provider in order)):
+            problems.append(f"{label}.{role} must list distinct ids from providers")
 
 
 def check_playbook(problems, key, playbook, providers, condition):
@@ -225,6 +238,7 @@ def check(path):
             problems.append(f"tiers.{tier} missing")
     check_tiers(problems, data.get("tiers"), providers, "tiers")
     check_quota(problems, data.get("quota", {}), providers)
+    check_roles(problems, data.get("roles"), providers)
     profiles = check_profiles(problems, data, providers)
     condition = condition_pattern(providers)
     for key, playbook in data["playbooks"].items():

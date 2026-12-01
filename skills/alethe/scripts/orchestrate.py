@@ -398,13 +398,14 @@ PLAYBOOKS_VERSION = 1
 PLAYBOOK_TOP_FIELDS = {
     "version", "goal", "setup", "principles", "providers", "models", "adapters", "routes",
     "tiers", "quota", "budget", "profile", "profiles", "pickOrder", "playbooks", "routing", "sources", "passive",
+    "roles",
 }
 PLAYBOOK_PHASE_FIELDS = {
     "id", "role", "who", "tier", "provider", "model", "effort", "readOnly", "workers", "isolate",
     "runner", "does", "returns", "limit", "gate", "if", "with", "after", "then", "rules",
 }
 PLAYBOOK_FIELDS = {"name", "goal", "pickWhen", "saves", "avoidWhen", "source", "next", "phases"}
-PLAYBOOK_PROFILE_FIELDS = {"name", "summary", "order", "quota", "tiers"}
+PLAYBOOK_PROFILE_FIELDS = {"name", "summary", "order", "quota", "tiers", "roles"}
 PLAYBOOK_PHASE_ENUMS = {
     "who": ("lead", "worker"), "tier": MODEL_TIERS,
     "runner": tuple(name for name in STRATEGIES if name != "auto"), "then": ("next", "recheck", "done"),
@@ -796,6 +797,18 @@ def playbook_structure_errors(data: Any) -> List[str]:
             problem(budget, "warnAt", "budget.warnAt", "must be an integer between 1 and 100")
         if "whenLow" in budget and budget["whenLow"] not in ("finish-and-report", "downgrade-tier", "stop"):
             problem(budget, "whenLow", "budget.whenLow", "must be finish-and-report, downgrade-tier or stop")
+    def roles(value: Any, parent: Any, key: str, label: str) -> None:
+        if not mapping(value, parent, key, label):
+            return
+        for role, order in value.items():
+            if not re.fullmatch(r"[a-z][a-z0-9 -]{0,39}", str(role)):
+                problem(value, role, f"{label}.{role}", "must be a lowercase role name such as reviewer")
+            elif strings(order, value, role, f"{label}.{role}") and (
+                    not order or len(set(order)) != len(order) or any(provider not in providers for provider in order)):
+                problem(value, role, f"{label}.{role}", "must list distinct ids from providers and cannot be empty")
+
+    if "roles" in data:
+        roles(data["roles"], data, "roles", "roles")
     profiles = data.get("profiles", {})
     if mapping(profiles, data, "profiles", "profiles"):
         active = data.get("profile")
@@ -809,6 +822,8 @@ def playbook_structure_errors(data: Any) -> List[str]:
                 tiers(value["tiers"], value, "tiers", f"{label}.tiers")
             if "quota" in value:
                 quota(value["quota"], value, "quota", f"{label}.quota")
+            if "roles" in value:
+                roles(value["roles"], value, "roles", f"{label}.roles")
             if "order" in value and strings(value["order"], value, "order", f"{label}.order"):
                 order = value["order"]
                 if len(set(order)) != len(order) or any(provider not in providers for provider in order):
@@ -919,6 +934,7 @@ def playbook_settings(policy_path: Optional[Path] = None) -> Dict[str, Any]:
     order = profile.get("order", data["providers"])
     data["providers"] = [*order, *(provider for provider in data["providers"] if provider not in order)]
     data["quota"] = {**data.get("quota", {}), **profile.get("quota", {})}
+    data["roles"] = {**data.get("roles", {}), **profile.get("roles", {})}
     data["passive"] = {**copy.deepcopy(PASSIVE_DEFAULTS), **data.get("passive", {})}
     return data
 
@@ -986,7 +1002,7 @@ def playbook_output(policy_path: Path, book_id: Optional[str], pick: bool, as_js
     payload = {
         "id": book_id, "playbook": parsed["playbooks"][book_id], "profile": settings["profile"],
         "tiers": settings["tiers"], "providers": settings["providers"],
-        "quota": settings.get("quota", {}), "budget": settings.get("budget", {}),
+        "quota": settings.get("quota", {}), "budget": settings.get("budget", {}), "roles": settings.get("roles", {}),
     }
     if as_json:
         return json.dumps(payload, indent=2, ensure_ascii=False)
@@ -1015,6 +1031,32 @@ def init_playbooks(policy_path: Path, force: bool) -> Path:
     temporary.write_text(text, encoding="utf-8")
     os.replace(temporary, target)
     return target
+
+
+def profile_payload(policy_path: Path, name: Optional[str] = None) -> Dict[str, Any]:
+    """Show the profiles, or make one active in the user's playbooks copy (created from the bundled file if missing)."""
+    _, parsed = loaded_playbooks(policy_path)
+    if name is not None:
+        if name not in parsed["profiles"]:
+            raise PlanError(f"unknown profile {name}; choose from {', '.join(parsed['profiles'])}")
+        target = user_playbooks_path(policy_path)
+        if not target.is_file():
+            init_playbooks(policy_path, False)
+        text = read_playbooks(target)
+        updated, count = re.subn(r"(?m)^profile:[ \t]*\S+[ \t]*$", f"profile: {name}", text, count=1)
+        if not count:
+            raise PlanError(f"{target} has no top-level `profile:` line; add `profile: {name}`")
+        atomic_write_text(target, updated)
+        parsed = loaded_playbooks(policy_path)[1]
+    settings = playbook_settings(policy_path)
+    return {
+        "path": str(effective_playbooks_path(policy_path)),
+        "active": settings["profile"],
+        "profiles": {key: {"name": value.get("name", key), "summary": value.get("summary", "")}
+                     for key, value in parsed["profiles"].items()},
+        "providers": settings["providers"], "quota": settings.get("quota", {}),
+        "roles": settings.get("roles", {}), "tiers": settings["tiers"],
+    }
 
 
 USAGE_FILE = "alethe-usage.json"
@@ -2059,6 +2101,8 @@ def choose_provider(requested: str, worker: Dict[str, Any], policy: Dict[str, An
         raise PlanError(
             f"worker {worker['id']} must name the provider that owns its resumed session"
         )
+    role_order = [provider for provider in worker.get("roleProviders") or [] if provider in candidates]
+    candidates = [*role_order, *(provider for provider in candidates if provider not in role_order)]
     if requested == "auto":
         if worker.get("model") or worker.get("effort"):
             raise PlanError(f"worker {worker['id']} cannot combine provider auto with model or effort")
@@ -2189,6 +2233,98 @@ def validate_path_guard(item: Dict[str, Any], worker_id: str, mode: str, isolate
 def command_line(parts: Sequence[str]) -> str:
     """The exact string an agent types for a command; agy permission rules match it literally."""
     return " ".join(f'"{part}"' if re.search(r'[\s|&<>^%!;]', part) or not part else part for part in parts)
+
+
+# A backslash path typed into JSON or a shell string turns "\a", "\b", "\f", "\t", "\v" or "\r" into a
+# control character. Map each one back to the backslash and letter it came from.
+CONTROL_CHARACTER_ESCAPES = {"\a": "a", "\b": "b", "\f": "f", "\t": "t", "\v": "v", "\r": "r"}
+# Lowercase folders that only ever start a file path, never a PHP namespace or a test filter.
+PATH_FOLDERS = ("vendor", "node_modules", "storage", "bin", "scripts", "tools", ".venv", "venv")
+
+
+def normalize_allowed_command(command: str, label: str) -> str:
+    """The exact command string agy is allowed to run, with Windows file paths in forward slashes.
+
+    agy matches allow rules literally, and a backslash inside the rule or the generated settings
+    can be read as an escape, so file paths are written with "/". PHP, Node, Python and Composer
+    all accept forward slashes on Windows. Backslashes that are not file paths, such as a
+    namespaced --filter, stay as written.
+    """
+    restored = "".join(f"\\{CONTROL_CHARACTER_ESCAPES[char]}" if char in CONTROL_CHARACTER_ESCAPES else char
+                       for char in command.strip())
+    if any(ord(char) < 32 or ord(char) == 127 for char in restored):
+        raise PlanError(f"{label} contains a control character; write it on one line with forward slashes in paths")
+
+    def path_like(token: str) -> bool:
+        bare = token.strip("\"'")
+        if "\\" not in bare:
+            return False
+        first = bare.split("\\", 1)[0]
+        return bool(re.match(r"^(?:[A-Za-z]:|\.{1,2})$", first) or first in PATH_FOLDERS
+                    or re.search(r"\.[A-Za-z0-9]{1,5}$", bare))
+
+    return " ".join(token.replace("\\", "/") if path_like(token) else token for token in restored.split(" "))
+
+
+def project_commands(cwd: Path) -> List[str]:
+    """Exact check commands for the project in cwd, read from its manifests; nothing is installed or run.
+
+    agy allows only exact command strings, so these cover the usual whole-suite checks. A unit that
+    needs a filtered run gets that exact command from its acceptance or allowCommands.
+    """
+    root = checkout_root(cwd) or cwd
+    commands: List[str] = []
+
+    def exists(*names: str) -> bool:
+        return any((root / name).exists() for name in names)
+
+    def manifest(name: str) -> Dict[str, Any]:
+        value = read_optional_json(root / name)
+        return value if isinstance(value, dict) else {}
+
+    composer = manifest("composer.json")
+    if composer or exists("artisan"):
+        packages = {**(composer.get("require") or {}), **(composer.get("require-dev") or {})}
+        commands.append("php -v")
+        if exists("artisan"):
+            commands += ["php artisan --version", "php artisan test", "php artisan test --compact",
+                         "php artisan test --parallel"]
+        if exists("vendor/bin/pest") or "pestphp/pest" in packages:
+            commands.append("php vendor/bin/pest")
+        if exists("vendor/bin/phpunit") or "phpunit/phpunit" in packages:
+            commands.append("php vendor/bin/phpunit")
+        if exists("vendor/bin/pint") or "laravel/pint" in packages:
+            commands += ["php vendor/bin/pint --test", "php vendor/bin/pint --dirty"]
+        if exists("vendor/bin/phpstan") or "phpstan/phpstan" in packages or "larastan/larastan" in packages:
+            commands.append("php vendor/bin/phpstan analyse")
+        scripts = composer.get("scripts") or {}
+        commands += [f"composer {name}" for name in ("test", "lint", "analyse", "check") if name in scripts]
+    package = manifest("package.json")
+    if package:
+        manager = ("pnpm" if exists("pnpm-lock.yaml") else "yarn" if exists("yarn.lock")
+                   else "bun" if exists("bun.lockb", "bun.lock") else "npm")
+        commands.append("node -v")
+        scripts = package.get("scripts") or {}
+        for name in ("test", "lint", "typecheck", "type-check", "check", "build", "format:check"):
+            if name in scripts:
+                commands.append(f"{manager} run {name}")
+        if "test" in scripts and manager == "npm":
+            commands.append("npm test")
+    if exists("pytest.ini", "conftest.py", "tox.ini") or (exists("pyproject.toml") and exists("tests")):
+        commands.append("python -m pytest")
+    if exists("go.mod"):
+        commands += ["go test ./...", "go vet ./..."]
+    if exists("Cargo.toml"):
+        commands += ["cargo test", "cargo check"]
+    return list(dict.fromkeys(commands))
+
+
+def merged_allow_commands(worker: Dict[str, Any], cwd: Path) -> List[str]:
+    """The commands a headless agy writer may run: the plan's list, or the project's checks when it names none."""
+    commands = list(worker.get("allowCommands") or [])
+    if not worker.get("allowCommandsExplicit"):
+        commands += project_commands(cwd)
+    return list(dict.fromkeys(commands))
 
 
 def validate_acceptance(raw: Any, worker_id: str, mode: str) -> Optional[Dict[str, Any]]:
@@ -2346,6 +2482,7 @@ def validate_plan(
             "acceptance",
             "requires",
             "allowCommands",
+            "role",
         }
         if unknown:
             raise PlanError(
@@ -2400,8 +2537,12 @@ def validate_plan(
                 isinstance(command, str) and command.strip() and "\n" not in command and len(command) <= 500
                 for command in allow_commands)):
             raise PlanError(f"worker {worker_id}.allowCommands must be an array of single-line command strings")
-        if allow_commands is None:
-            allow_commands = [command_line([acceptance["command"], *acceptance["args"]])] if acceptance else []
+        allow_explicit = allow_commands is not None
+        allow_commands = list(allow_commands or [])
+        if acceptance:
+            allow_commands.append(command_line([acceptance["command"], *acceptance["args"]]))
+        allow_commands = list(dict.fromkeys(
+            normalize_allowed_command(command, f"worker {worker_id}.allowCommands") for command in allow_commands))
         model = optional_name(item.get("model"), f"worker {worker_id}.model")
         effort = optional_name(item.get("effort"), f"worker {worker_id}.effort")
         tier = item.get("tier", "standard")
@@ -2411,6 +2552,7 @@ def validate_plan(
             raise PlanError(
                 f"worker {worker_id} cannot combine tier {tier} with an explicit model or effort"
             )
+        role = optional_name(item.get("role"), f"worker {worker_id}.role")
         resume = optional_name(item.get("resume"), f"worker {worker_id}.resume")
         if resume and isolate:
             raise PlanError(f"worker {worker_id} cannot combine resume with isolate")
@@ -2448,7 +2590,11 @@ def validate_plan(
             "pathGuard": path_guard,
             "acceptance": acceptance,
             "requires": requires,
-            "allowCommands": [command.strip() for command in allow_commands],
+            "allowCommands": allow_commands,
+            "allowCommandsExplicit": allow_explicit,
+            "pinnedModel": bool(model or effort),
+            "role": role,
+            "roleProviders": list(settings.get("roles", {}).get(role, [])) if role else [],
             "task": task,
             "trust": copy.deepcopy(policy["trust"]),
         }
@@ -2461,7 +2607,8 @@ def validate_plan(
         if chosen_provider == requested_provider:
             normalized["routingNote"] = None
         elif requested_provider == "auto":
-            normalized["routingNote"] = "selected by provider order"
+            normalized["routingNote"] = (f"selected by role {role}" if role and chosen_provider in normalized["roleProviders"]
+                                         else "selected by provider order")
         else:
             normalized["routingNote"] = (
                 f"conserved provider {requested_provider} replaced by providerSwitch=automatic"
@@ -2978,8 +3125,8 @@ def build_invocation(
         if resume:
             args += ["--conversation", resume]
         task = worker["task"]
-        allowed = worker.get("allowCommands") or []
-        if mode == "write" and allowed and "--settings" in help_text:
+        allowed = merged_allow_commands(worker, cwd) if mode == "write" else []
+        if allowed and "--settings" in help_text:
             # Headless accept-edits denies every shell command; agy allows only exact command strings.
             settings_path = worker_dir / "agy-settings.json"
             atomic_write_json(settings_path, {"permissions": {"allow": [f"command({command})" for command in allowed]}})
@@ -4055,6 +4202,62 @@ def revert_read_only_changes(root: Path, before: Dict[str, str], after: Dict[str
             shutil.copy2(source, target)
             source.unlink()
     return changed
+
+
+QUOTA_FAILURES = ("quota_low", "rate_limited")
+
+
+def run_worker_with_failover(
+    worker: Dict[str, Any],
+    run_id: str,
+    run_dir: Path,
+    state: BatchState,
+    help_cache: Dict[str, str],
+    help_lock: threading.Lock,
+    registry: ProcessRegistry,
+    tracker: BudgetTracker,
+    checkouts: CheckoutRegistry,
+) -> Dict[str, Any]:
+    """Run a unit; with providerSwitch automatic, move it to the next provider when its quota runs out."""
+    tried: List[str] = []
+    attempts: List[Dict[str, Any]] = list(worker.get("failover") or [])
+    attempt = 0
+    while True:
+        outcome = run_worker(worker, run_id if not attempt else f"{run_id}-r{attempt}", run_dir, state,
+                             help_cache, help_lock, registry, tracker, checkouts)
+        if outcome.get("failureKind") not in QUOTA_FAILURES or (run_dir / STOP_FILE).exists():
+            break
+        tried.append(worker["provider"])
+        try:
+            policy_path = Path(state.value["policyPath"])
+            policy = load_policy(policy_path)
+            usage = usage_payload(policy_path, refresh=False)
+            target = failover_target(worker, usage, policy, tried, True, recent_provider_limits(policy_path))
+            settings = playbook_settings(policy_path) if target else None
+        except (OSError, PlanError):
+            target = None
+        if not target:
+            break
+        attempt += 1
+        worker_dir = run_dir / "workers" / worker["id"]
+        keep = run_dir / "workers" / f"{worker['id']}.attempt-{attempt}-{worker['provider']}"
+        try:
+            os.replace(worker_dir, keep)
+        except OSError:
+            break
+        reason = f"{worker['provider']} stopped on its usage limit" if outcome["failureKind"] == "rate_limited" else (
+            f"{worker['provider']} reached quota.stopAt before it started")
+        task = worker["task"]
+        if outcome["failureKind"] == "rate_limited" and worker["mode"] == "write" and not worker["isolate"]:
+            task += (f"\n\nA previous attempt on {worker['provider']} stopped at its usage limit and may have left "
+                     "partial edits in this checkout. Read `git status` and `git diff` first and continue from them.")
+        worker = {**moved_worker(worker, target, reason, policy, settings), "task": task}
+        attempts = worker["failover"]
+    if attempts:
+        outcome["failover"] = attempts
+        atomic_write_json(run_dir / "workers" / worker["id"] / "outcome.json", outcome)
+        state.update_worker(worker["id"], {"failover": attempts})
+    return outcome
 
 
 def run_worker(
@@ -5563,7 +5766,7 @@ def plan_warnings(plan: Dict[str, Any]) -> List[str]:
     for worker in workers:
         name = worker["id"]
         if (worker["provider"] == "agy" and worker["mode"] == "write" and worker.get("requires")
-                and not worker.get("allowCommands")):
+                and not merged_allow_commands(worker, Path(worker["cwd"]))):
             warnings.append(f"{name}: agy runs headless with every shell command denied; list the exact commands it "
                             "needs in allowCommands (or set acceptance) so it can run "
                             + ", ".join(worker["requires"]))
@@ -5630,6 +5833,81 @@ def install_interruption_handlers() -> Dict[int, Any]:
     return previous
 
 
+def quota_state(worker: Dict[str, Any], usage: Dict[str, Any]) -> Tuple[bool, bool]:
+    """(low, blocked) for the quota windows this worker draws on."""
+    reading = usage["providers"].get(worker["provider"], {}).get("windows", {})
+    windows = [reading[name] for name in worker_windows(worker) if name in reading]
+    return any(window["low"] for window in windows), any(window["blocked"] for window in windows)
+
+
+def failover_target(
+    worker: Dict[str, Any], usage: Dict[str, Any], policy: Dict[str, Any], tried: Sequence[str],
+    blocked: bool, limits: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[str]:
+    """The next provider that can take this unit: role order first, then policy.providerOrder.
+
+    A provider with fresh room wins. When the current one is out of quota, a provider whose quota is
+    unknown (no reading or a stale one) is still better than stopping the work.
+    """
+    if (policy["providerSwitch"] != "automatic" or worker["provider"] == "custom" or worker.get("resume")
+            or worker.get("claudeSkills")):
+        return None
+    available = available_builtin_providers()
+    conserved = set(policy["conserveProviders"])
+    order = [*(worker.get("roleProviders") or []), *policy["providerOrder"]]
+    room, unknown = [], []
+    for provider in dict.fromkeys(order):
+        if (provider in tried or provider == worker["provider"] or provider not in available or provider in conserved
+                or (worker["mode"] == "read-only" and not PROVIDER_CAPABILITIES[provider]["readOnly"])
+                or any(tool in (limits or {}).get(provider, {}) for tool in worker.get("requires") or [])):
+            continue
+        reading = usage["providers"].get(provider)
+        if not reading or reading["missing"] or reading["stale"]:
+            unknown.append(provider)
+        elif not reading["low"] and not reading["blocked"]:
+            room.append(provider)
+    if room:
+        return room[0]
+    return unknown[0] if blocked and unknown else None
+
+
+def moved_worker(
+    worker: Dict[str, Any], target: str, reason: str, policy: Dict[str, Any], settings: Dict[str, Any],
+) -> Dict[str, Any]:
+    """The same unit on another provider, on the same tier; a provider-specific model pin cannot follow it."""
+    moved = resolve_model_tier({**worker, "provider": target, "model": None, "effort": None}, policy, settings)
+    note = f"moved from {worker['provider']} to {target}: {reason}"
+    if worker.get("pinnedModel"):
+        note += f"; its {worker['provider']} model pin was replaced by tier {worker['tier']}"
+    moved["routingNote"] = note
+    moved["failover"] = [*(worker.get("failover") or []), {"from": worker["provider"], "to": target, "reason": reason,
+                                                          "at": now_iso()}]
+    return moved
+
+
+def apply_quota_failover(
+    workers: Sequence[Dict[str, Any]], policy: Dict[str, Any], policy_path: Path, usage: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """With providerSwitch automatic, move units off a provider at quota.criticalThreshold before they start."""
+    if policy["providerSwitch"] != "automatic":
+        return list(workers)
+    try:
+        usage = usage or usage_payload(policy_path)
+        settings = playbook_settings(policy_path)
+    except (OSError, PlanError):
+        return list(workers)
+    limits = recent_provider_limits(policy_path)
+    result = []
+    for worker in workers:
+        low, blocked = quota_state(worker, usage) if worker["provider"] in QUOTA_PROVIDERS else (False, False)
+        target = failover_target(worker, usage, policy, [], blocked, limits) if low or blocked else None
+        if target:
+            line = usage["stopAt"] if blocked else usage["criticalThreshold"]
+            worker = moved_worker(worker, target, f"{worker['provider']} quota at or past {line:g}%", policy, settings)
+        result.append(worker)
+    return result
+
+
 def refuse_low_quota(workers: Sequence[Dict[str, Any]], policy_path: Path) -> None:
     refusal = quota_refusal(workers, policy_path)
     if refusal is not None:
@@ -5644,6 +5922,7 @@ def detach_run(
     orchestration = run_dir.parent if run_dir and (run_dir.parent / ORCHESTRATION_FILE).is_file() else None
     plan = validate_plan(read_json(plan_path), plan_path.resolve(), load_policy(policy_path), strategy,
                          policy_path, orchestration)
+    plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if not allow_low_quota:
         refuse_low_quota(plan["workers"], policy_path)
     target = (run_dir or default_run_dir()).expanduser().resolve()
@@ -5713,6 +5992,7 @@ def run_batch(
     orchestration = requested_run_dir.parent if requested_run_dir and (requested_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
     plan = validate_plan(read_json(plan_path), plan_path.resolve(), load_policy(policy_path),
                          strategy_override, policy_path, orchestration)
+    plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if not (allow_low_quota or background):
         refuse_low_quota(plan["workers"], policy_path)
     started = dt.datetime.now(dt.timezone.utc)
@@ -5792,7 +6072,7 @@ def run_batch(
     try:
         futures = [
             executor.submit(
-                run_worker,
+                run_worker_with_failover,
                 worker,
                 run_id,
                 run_dir,
@@ -6835,6 +7115,7 @@ def doctor_payload(policy_path: Path) -> Dict[str, Any]:
         "providers": providers,
         "playbooks": playbooks,
         "installedProviders": installed,
+        "projectCommands": project_commands(Path.cwd()),
         "hints": hints,
     }
 
@@ -6963,6 +7244,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     playbook_parser.add_argument("--path", action="store_true", help="print only the effective file path")
     playbook_parser.add_argument("--init", action="store_true", help="copy the bundled playbooks for editing")
     playbook_parser.add_argument("--force", action="store_true", help="with --init, replace an existing copy")
+    profile_parser = subparsers.add_parser(
+        "profile", help="show the profiles, or switch the active one (savings, base, aggressive or your own)"
+    )
+    profile_parser.add_argument("name", nargs="?", help="profile to make active in your playbooks copy")
+    profile_parser.add_argument("--policy", type=Path)
+    commands_parser = subparsers.add_parser(
+        "commands", help="list the exact check commands detected for a project (agy allowCommands)"
+    )
+    commands_parser.add_argument("--cwd", type=Path, default=Path.cwd())
     editor_parser = subparsers.add_parser(
         "editor", help="write the playbooks as an interactive HTML flow editor and open it"
     )
@@ -7135,6 +7425,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 0
             print(playbook_output(policy_path, args.id, args.pick, args.json))
             return 0
+        if args.command == "profile":
+            policy_path = (args.policy or default_policy_path()).expanduser().resolve()
+            print(json.dumps(profile_payload(policy_path, args.name), indent=2, ensure_ascii=False))
+            return 0
+        if args.command == "commands":
+            cwd = args.cwd.expanduser().resolve()
+            print(json.dumps({"cwd": str(cwd), "allowCommands": project_commands(cwd)}, indent=2, ensure_ascii=False))
+            return 0
         if args.command == "editor":
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
             payload = write_editor(policy_path, args.out)
@@ -7305,6 +7603,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.strategy,
                 policy_path,
             )
+            plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
             preview = plan_payload(plan, args.plan.resolve(), policy_path)
             if args.write:
                 atomic_write_json(args.write, preview)
