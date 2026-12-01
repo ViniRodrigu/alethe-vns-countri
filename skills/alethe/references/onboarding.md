@@ -31,7 +31,12 @@ find out; skip answers already given or saved in the policy, playbooks or prices
 7. Run `models` for model prices and relative `low`/`mid`/`high` ranks. For any needed missing price
    or price older than 60 days, look it up only on the vendor's official pricing page, tell the
    user, and save the entry with `source` and `asOf` in `alethe-prices.json`. Never guess a price.
-8. For a route such as 9router, record whether it is installed and running and which CLIs the user
+8. Run `commands --cwd <project>` in the user's main project and show the checks it detected; an
+   Antigravity writer gets them automatically. Do not write a wrapper script or a project-specific
+   database name into the skill; project settings stay in the project (`.env.testing`,
+   `phpunit.xml`). Claude Code may refuse to write permission files for other AIs on the user's
+   machine; give the user the command to run instead.
+9. For a route such as 9router, record whether it is installed and running and which CLIs the user
    wants it to carry. A route is a separate diagram node, not a worker. Inspect the app
    configuration or environment before calling it active, and never start, install or reconfigure
    it.
@@ -88,8 +93,10 @@ preferences they approve; declining setup is not consent to change modes.
    gate still applies unless their standing instruction explicitly says to go ahead.
 4. Offer a preview diagram of the active profile.
 
-Later, "use savings" or "go aggressive" changes `profile` in the copy; confirm it when it is an
-ongoing change, or apply it to this run only.
+Later, "use savings" or "go aggressive" runs `profile savings` or `profile aggressive`; confirm it
+when it is an ongoing change, or apply it to this run only. To remap which AI takes each role, edit
+`roles` in the copy (or under one profile). Ask once whether units should move to the next provider
+automatically when a quota gets low (`policy set --provider-switch automatic`) or ask first.
 
 ## Ready-made routes
 

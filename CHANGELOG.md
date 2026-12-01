@@ -3,6 +3,22 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 31
+
+- Antigravity permissions follow the user's project, with nothing tied to one machine: an agy
+  writer without `allowCommands` gets the checks detected from the project's manifests (Laravel,
+  Pest/PHPUnit, Pint, PHPStan, Composer scripts, npm/pnpm/yarn/bun scripts, pytest, Go, Cargo).
+  `orchestrate.py commands` lists them and `doctor` shows them for the current folder. The
+  `acceptance` command is always allowed.
+- Allowed commands write file paths with forward slashes and repair control characters left by
+  `\a`, `\b`, `\t`... in a backslashed Windows path, which made agy deny the command.
+- `profile [name]` shows the profiles or switches the active one (`savings`, `base`,
+  `aggressive`) in the user's playbooks copy.
+- A `roles` map in the playbooks (top level or per profile) chooses which AI takes each role; a
+  worker with `role` and `provider: auto` follows it.
+- With `providerSwitch: automatic`, units move off a provider at `quota.criticalThreshold` before
+  a wave, and a unit that hits its usage limit mid-run finishes on the next provider.
+
 ## 30
 
 - Antigravity writers can run the shell commands they need: `allowCommands` (default: the

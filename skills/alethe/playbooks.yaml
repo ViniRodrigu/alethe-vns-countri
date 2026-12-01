@@ -47,6 +47,16 @@ quota:
   spareMinLeft: 30
   planEnds: {}
 
+# Which AI takes which role. A worker with `role: reviewer` and `provider: auto` tries these in
+# order, then falls back to the profile order; quota failover follows the same list. Add the same
+# key under a profile to remap only while that profile is active. Example:
+#   roles:
+#     planner: [claude]
+#     reviewer: [codex, claude]
+#     scout: [agy, codex]
+#     builder: [codex, agy]
+roles: {}
+
 passive:
   checkEveryMinutes: 15
   spendStepUsd: 5

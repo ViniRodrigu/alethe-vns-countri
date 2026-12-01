@@ -77,11 +77,36 @@ Headless `agy --mode accept-edits` denies every shell command. agy 1.5.18 accept
 `--settings <file>` with `{"permissions":{"allow":["command(<exact command>)"]}}`, and each rule
 matches one exact command string, without wildcards. For an agy `mode: write` worker, the runner
 writes that file from `allowCommands` and passes `--settings`, and the brief lists the commands to
-type exactly. `allowCommands` defaults to the worker's `acceptance` command, so a worker with
-`acceptance: {"command": "php", "args": ["artisan", "test", "--filter", "InvoiceTest"]}` may run
-`php artisan test --filter InvoiceTest` and nothing else. When agy refuses a command but still
-edited files, the runner's own checks decide the outcome; `permission_denied` remains only when
-nothing changed. A dry run warns for an agy writer with `requires` and no allowed command.
+type exactly.
+
+What it may run, with nothing tied to one machine or project:
+
+- Without `allowCommands`, the worker gets the project's usual checks, read from the manifests in
+  its checkout (`orchestrate.py commands --cwd <project>` prints them, and `doctor` shows them for
+  the current folder): for Laravel `php -v`, `php artisan test` (plus `--compact`/`--parallel`),
+  `php vendor/bin/pest` or `php vendor/bin/phpunit`, Pint and PHPStan when installed and the
+  `composer` scripts named test/lint/analyse/check; for Node `node -v` and `<npm|pnpm|yarn|bun> run`
+  test/lint/typecheck/check/build; `python -m pytest`, `go test ./...` and `cargo test` when those
+  projects are present. Nothing is installed or run to find them.
+- With `allowCommands`, exactly that list, which replaces the detected checks.
+- The `acceptance` command is always added, so `acceptance: {"command": "php", "args": ["artisan",
+  "test", "--filter", "InvoiceTest"]}` lets the worker run `php artisan test --filter InvoiceTest`.
+  A filtered run must be listed in full this way: rules have no wildcards.
+
+File paths in each command are written with forward slashes (`php storage/app/check.php`, not
+`storage\app\check.php`): a backslash in a rule can be read as an escape (`\a` becomes a control
+character), and PHP, Node, Python and Composer accept `/` on Windows. The runner converts
+backslashed file paths and repairs control characters that came from them; a namespaced
+`--filter Tests\Feature\X` keeps its backslashes. Prefer calling an interpreter (`php`, `node`,
+`python`) over a `.cmd` or `.bat` wrapper.
+
+Keep project details out of the command: a separate test database belongs in the project's
+`.env.testing` or `phpunit.xml` (`<env name="DB_DATABASE" value="..."/>`), which `php artisan
+test` already reads, not in a wrapper script the skill would have to know about.
+
+When agy refuses a command but still edited files, the runner's own checks decide the outcome;
+`permission_denied` remains only when nothing changed. A dry run warns for an agy writer with
+`requires` and no allowed command.
 
 ### Antigravity models
 
