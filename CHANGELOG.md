@@ -3,6 +3,12 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 32 stage 2
+
+- A write unit that hits a provider usage limit continues on the next provider with a handoff
+  package and, for isolated work, reuses its worktree. If acceptance fails, it gets one clean
+  restart; both attempt directories and the handoff package remain in the run artifacts.
+
 ## 32 stage 1
 
 - Automatic quota refresh runs before validation, dry runs and waves when installed providers have

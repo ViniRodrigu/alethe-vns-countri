@@ -215,10 +215,10 @@ Never let a provider run out, under every goal, profile and runner strategy, ask
 `providerSwitch: automatic`, the runner does this itself: before a wave it moves a unit whose
 provider is at `quota.criticalThreshold` to the next provider with room (role order first, then
 `providerOrder`), keeping its tier; at `quota.stopAt` it also accepts a provider whose quota is
-unknown rather than stop. A unit that hits its usage limit mid-run is run again on the next
-provider; the first attempt stays in `workers/<id>.attempt-N-<provider>` and the outcome lists
-`failover`. Units with `resume` or `claudeSkills` never move. Tell the user in one line when a unit
-moved. Before every wave:
+unknown rather than stop. A write unit that hits its usage limit mid-run continues on the next
+provider from its partial work, and gets one clean restart if acceptance fails; the first attempt
+stays in `workers/<id>.attempt-N-<provider>` and the outcome lists `failover`. Units with `resume`
+or `claudeSkills` never move. Tell the user in one line when a unit moved. Before every wave:
 
 1. Run `scripts/orchestrate.py usage`. Codex readings come from its session files, Claude readings
    from each Claude worker's `rate_limit_event`, and Antigravity (`agy`) readings from `agy -p /usage`.

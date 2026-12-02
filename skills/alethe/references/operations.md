@@ -124,6 +124,22 @@ With subscription billing, quota percent is what is spent; with API billing, the
 `dry-run` uses the table for `listPriceEstimateUsd`, an estimate rather than reported spend or a
 subscription bill. The report continues to show only metrics the CLIs reported.
 
+## Handoff when a provider runs out mid-unit
+
+Only a `rate_limited` failure in a `mode: "write"` unit creates a handoff. The next provider
+receives a continuation brief with the previous provider and reason, touched paths from
+`status.txt`, the prior diff when it is at most 200 KB, and the tail of `result.md`. Oversized
+diffs are omitted with an instruction to read `git diff`. The package is saved as
+`workers/<id>.handoff-N.json`; the previous attempt stays in
+`workers/<id>.attempt-N-<provider>`.
+
+For an isolated unit, the next provider reuses the same worktree, so untracked partial files remain
+available. If that continued attempt fails its acceptance check, the runner preserves it as
+`workers/<id>.attempt-N-<provider>-continued`, resets and cleans the worktree to the unit starting
+commit, then retries once on the same provider with a clean restart brief. No second clean restart
+is made. `quota_low`, read-only units and other failures do not create handoffs. Handoff read or
+reset errors are recorded as `handoffError` and fall back to the existing failover behavior.
+
 ## The current orchestration
 
 `new "<title>"` creates an orchestration folder under `orchestrations/` next to the saved policy
