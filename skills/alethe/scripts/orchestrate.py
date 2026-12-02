@@ -1082,6 +1082,59 @@ def profile_payload(policy_path: Path, name: Optional[str] = None) -> Dict[str, 
     }
 
 
+ROLE_NAMES = ("planner", "reviewer", "builder", "scout", "chore")
+
+
+def auto_roles(lead: Optional[str], available: Sequence[str],
+               provider_order: Sequence[str]) -> Dict[str, List[str]]:
+    """Order available providers for each role, starting with the lead's family."""
+    order = list(dict.fromkeys(provider for provider in provider_order if provider in available))
+    if lead in available:
+        order = [lead, *(provider for provider in order if provider != lead)]
+    return {role: list(order) for role in ROLE_NAMES}
+
+
+def roles_payload(policy_path: Path, write: bool, plan_ends: Mapping[str, str]) -> Dict[str, Any]:
+    """Preview auto roles and renewal dates, optionally saving them to the user's copy."""
+    for provider, date in plan_ends.items():
+        if provider not in BUILTIN_PROVIDERS:
+            raise PlanError(f"unknown planEnds provider {provider!r}; choose from {', '.join(BUILTIN_PROVIDERS)}")
+        try:
+            dt.date.fromisoformat(date)
+        except (TypeError, ValueError) as error:
+            raise PlanError(f"planEnds.{provider} must be a valid YYYY-MM-DD date") from error
+    policy = load_policy(policy_path)
+    available = available_builtin_providers()
+    lead = routing.lead_family(os.environ, policy, available)
+    roles = auto_roles(lead, available, policy["providerOrder"])
+    payload = {"lead": lead, "roles": roles, "planEnds": dict(plan_ends)}
+    if write:
+        target = user_playbooks_path(policy_path)
+        if not target.is_file():
+            init_playbooks(policy_path, False)
+        text = read_playbooks(target)
+        role_map = "{" + ", ".join(f"{role}: [{', '.join(order)}]" for role, order in roles.items()) + "}"
+        updated, count = re.subn(r"(?m)^roles:[^\n]*$", f"roles: {role_map}", text, count=1)
+        if not count:
+            raise PlanError(f"{target} has no top-level `roles:` line; add `roles: {{}}`")
+        quota_block = re.search(r"(?m)^quota:[ \t]*(?:#[^\n]*)?\n[\s\S]*?(?=^[^\s#]|\Z)", updated)
+        # Keep renewal dates saved earlier; new ones replace only their provider.
+        saved = (parse_playbooks_yaml(text).get("quota") or {}).get("planEnds") or {}
+        merged = {**{str(key): str(value) for key, value in saved.items()}, **plan_ends}
+        payload["planEnds"] = merged
+        dates = "{" + ", ".join(f"{provider}: {json.dumps(date)}" for provider, date in merged.items()) + "}"
+        block, count = re.subn(r"(?m)^  planEnds:[^\n]*$", f"  planEnds: {dates}",
+                               quota_block.group() if quota_block else "", count=1)
+        if not count:
+            raise PlanError(f"{target} has no `planEnds:` line under `quota:`; add `  planEnds: {{}}` under `quota:`")
+        updated = updated[:quota_block.start()] + block + updated[quota_block.end():]
+        errors = playbook_structure_errors(parse_playbooks_yaml(updated))
+        if errors:
+            raise PlanError(f"cannot update playbooks at {target}: " + "; ".join(errors))
+        atomic_write_text(target, updated)
+    return payload
+
+
 USAGE_FILE = "alethe-usage.json"
 PRICES_FILE = "prices.json"
 USER_PRICES_FILE = "alethe-prices.json"
@@ -7681,6 +7734,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     profile_parser.add_argument("name", nargs="?", help="profile to make active in your playbooks copy")
     profile_parser.add_argument("--policy", type=Path)
+    roles_parser = subparsers.add_parser("roles", help="preview or save auto roles and subscription renewal dates")
+    roles_parser.add_argument("--write", action="store_true", help="update your playbooks copy")
+    roles_parser.add_argument("--plan-ends", nargs="+", default=[], metavar="PROVIDER=YYYY-MM-DD")
+    roles_parser.add_argument("--policy", type=Path)
     commands_parser = subparsers.add_parser(
         "commands", help="list the exact check commands detected for a project (agy allowCommands)"
     )
@@ -7874,6 +7931,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "profile":
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
             print(json.dumps(profile_payload(policy_path, args.name), indent=2, ensure_ascii=False))
+            return 0
+        if args.command == "roles":
+            policy_path = (args.policy or default_policy_path()).expanduser().resolve()
+            plan_ends = {}
+            for pair in args.plan_ends:
+                provider, separator, date = pair.partition("=")
+                if not separator:
+                    raise PlanError(f"expected provider=YYYY-MM-DD, got {pair!r}")
+                plan_ends[provider] = date
+            print(json.dumps(roles_payload(policy_path, args.write, plan_ends), indent=2, ensure_ascii=False))
             return 0
         if args.command == "commands":
             cwd = args.cwd.expanduser().resolve()
