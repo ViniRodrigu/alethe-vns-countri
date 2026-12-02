@@ -141,6 +141,31 @@ budgets still hold. Never lower a tier to dodge a low provider, and never run in
 changes with `note "<reason and readings>" --kind switch`. See [playbooks.md](playbooks.md) for
 conditions that still need Alethe or the user. Never infer available quota from a CLI's presence.
 
+## Lead family and headroom
+
+For `provider: auto`, `pick_provider` receives candidates already filtered for installation, mode,
+conservation and monthly caps. It applies these rules:
+
+1. Compute headroom as `quota.criticalThreshold` minus the highest usage among the `5h`, `week`
+   and `month` windows. A reset window counts as zero; missing or stale readings are unknown.
+   Exclude candidates whose reading is blocked.
+2. Choose the first entry of the first-choice list with positive headroom: the worker's
+   `roleProviders` when its role has a list, otherwise the lead family. Otherwise, choose the
+   provider with the most positive headroom.
+3. Headroom values within `TIE_POINTS = 5.0` points tie; resolve the tie by `roleProviders`, then
+   `policy.providerOrder`, then the original candidate order. If the lead family is past threshold,
+   include that in the routing reason.
+4. If nobody has positive headroom, choose the first provider with unknown quota in that same
+   tie order.
+5. If every remaining quota is known and past threshold, choose the least-used provider (the
+   highest, least-negative headroom).
+6. If no candidates remain, routing fails with the `quota.stopAt` reason.
+
+The lead family comes first from `policy.leadProvider` when that provider is available. Otherwise,
+Alethe detects Claude, Codex or Antigravity/Agy from the corresponding environment variable
+prefixes, then falls back to the first available provider in `policy.providerOrder`. An explicit
+`roles` list for a worker takes precedence over this lead-family choice.
+
 ## Keep handoffs small
 
 Ask a research worker for findings with file/line or source evidence, not a narrative transcript.

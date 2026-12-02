@@ -40,6 +40,17 @@ executables and versions, whether each CLI is logged in (`loggedIn`, or `null` w
 tell), whether the saved policy exists, parses, and carries a budget, and whether the user's
 playbooks copy is valid. It also summarizes quota. Its `hints` explain what is missing.
 
+Before `validate`, `dry-run` and each `run` wave, Alethe automatically refreshes installed
+providers whose quota reading is missing or older than 15 minutes. Only one probe per provider
+runs at a time, guarded by `alethe-usage.<provider>.probe.lock` beside the policy file. Set
+`ALETHE_NO_REFRESH=1` to skip automatic probes; `doctor --no-refresh` does the same for that
+diagnostic run.
+
+Playbooks may set `budget.monthlyUsd` to per-provider dollar caps. Alethe tracks reported worker
+costs in `alethe-spend.jsonl` beside the policy and blocks a provider at its cap only when
+`alethe-prices.json` marks its billing as `api`. This ledger reflects API-reported billing only;
+subscription quota is not capped by it.
+
 `scaffold` prints a starter plan for a runner strategy so a plan never has to be written from memory.
 Worker tasks come back as TODO placeholders to replace, `parallel` workers already carry
 `isolate: true`, and `rescue` requires `--provider` because a resumed session belongs to one

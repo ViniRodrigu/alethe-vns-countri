@@ -3,6 +3,16 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 32 stage 1
+
+- Automatic quota refresh runs before validation, dry runs and waves when installed providers have
+  missing or older-than-15-minute readings. A per-provider lock prevents duplicate probes.
+- Automatic routing prefers the lead's provider family when it has headroom, then the provider
+  with the most room; role-specific provider lists take precedence. Five-point headroom ties follow
+  the configured provider order.
+- Playbooks can set `budget.monthlyUsd` caps for API-billed providers. Reported worker costs are
+  recorded in `alethe-spend.jsonl`; subscription billing is not subject to these caps.
+
 ## 31
 
 - Antigravity permissions follow the user's project, with nothing tied to one machine: an agy
