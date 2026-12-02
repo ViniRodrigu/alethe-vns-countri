@@ -9,7 +9,7 @@ find out; skip answers already given or saved in the policy, playbooks or prices
 
 1. Run `doctor` for the built-in CLIs: Codex, Claude Code, Agy / Antigravity and Kimi Code. A CLI
    with `loggedIn: false` goes in the notes with "log in first", not in `providers`; a run on it
-   would fail with `auth_required`.
+   would fail with `auth_required`. `doctor`'s `apiKeys` names the API key variables that are set, never their values.
 2. Look on PATH for other agent CLIs, such as `gemini`, `kiro-cli`, `copilot` or `opencode`, and for
    routes such as `9router`. Run each one's `--help` before counting it; a CLI that fails to start
    goes in the notes with the fix, not in `providers`. Ask: "Is there another AI CLI or routing
@@ -94,11 +94,14 @@ preferences they approve; declining setup is not consent to change modes.
    standing behavior. An explicit everywhere mode lasts 30 days and renews when set again;
    its goal controls delegation independently of the profile's models. The first-wave approval
    gate still applies unless their standing instruction explicitly says to go ahead.
-4. Offer a preview diagram of the active profile.
+4. Ask once for each subscription's renewal day (`YYYY-MM-DD`). After approval, save it with
+   `roles --write --plan-ends <provider>=<YYYY-MM-DD>`, which also writes `roles` from the CLIs
+   available here, lead family first. `roles` alone shows that proposal without writing.
+5. Offer a preview diagram of the active profile.
 
 Later, "use savings" or "go aggressive" runs `profile savings` or `profile aggressive`; confirm it
-when it is an ongoing change, or apply it to this run only. To remap which AI takes each role, edit
-`roles` in the copy (or under one profile). Ask once whether units should move to the next provider
+when it is an ongoing change, or apply it to this run only. To remap which AI takes each role, run
+`roles --write` (it fills `roles` from the available CLIs), or edit `roles` in the copy (or under one profile). Ask once whether units should move to the next provider
 automatically when a quota gets low (`policy set --provider-switch automatic`) or ask first.
 
 ## Ready-made routes

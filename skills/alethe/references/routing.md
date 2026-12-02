@@ -92,6 +92,11 @@ Check prices and relative ranks with `models`; missing or stale (>60 days) neede
 verified on the vendor's official pricing page and saved with `source` and `asOf` in
 `alethe-prices.json`. See [operations.md](operations.md) for billing and estimate rules.
 
+The strong tier reviews and fixes. A `mode: write` unit with `tier: strong` runs on the strong tier
+only when its `role` is `reviewer` or `fixer`, when `--allow-strong` is passed, or when its `why`
+cites the user's explicit request. Otherwise it runs on `standard` and gets a `tierNote` in
+`dry-run` and the report. Read-only units and the retries of the failure ladder are not affected.
+
 Model names change over time and the runner does not verify them; a misspelled model is a worker
 failure, surfaced in `outcome.json`.
 

@@ -23,7 +23,7 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import handoff
@@ -206,6 +206,7 @@ ORCHESTRATION_BUDGET_FIELDS = ("maxCalls", "maxReportedCostUsd", "maxReportedTok
 ORCHESTRATION_BUDGET_FILE = "budget.json"
 MAX_BUDGET_CALLS = 64
 MODEL_TIERS = ("cheap", "standard", "strong")
+STRONG_ROLES = {"reviewer", "fixer"}
 MODEL_TIER_KEYS = ("cheap", "strong")
 COST_REPORTING_PROVIDERS = ("claude",)
 ARGUMENT_PROMPT_LIMIT = 30000 if os.name == "nt" else 100000
@@ -304,6 +305,7 @@ Runtime contract:
 - Work only on this assigned unit and only inside the stated scope.
 - Do not delegate, spawn subagents, or launch another agent CLI.
 - Do not commit, push, tag, release, or open a pull request.
+- On Windows read text files as UTF-8 (`Get-Content -Encoding UTF8` or Python with `encoding='utf-8'`).
 - End with a concise handoff: outcome, evidence, files changed, checks run, failures, and risks.
 - Finish with a line `STATUS: DONE`, `STATUS: DONE_WITH_CONCERNS`, `STATUS: BLOCKED` or
   `STATUS: NEEDS_CONTEXT`, then a line `SUMMARY: <one sentence>`. Use BLOCKED or NEEDS_CONTEXT
@@ -1078,6 +1080,59 @@ def profile_payload(policy_path: Path, name: Optional[str] = None) -> Dict[str, 
         "providers": settings["providers"], "quota": settings.get("quota", {}),
         "roles": settings.get("roles", {}), "tiers": settings["tiers"],
     }
+
+
+ROLE_NAMES = ("planner", "reviewer", "builder", "scout", "chore")
+
+
+def auto_roles(lead: Optional[str], available: Sequence[str],
+               provider_order: Sequence[str]) -> Dict[str, List[str]]:
+    """Order available providers for each role, starting with the lead's family."""
+    order = list(dict.fromkeys(provider for provider in provider_order if provider in available))
+    if lead in available:
+        order = [lead, *(provider for provider in order if provider != lead)]
+    return {role: list(order) for role in ROLE_NAMES}
+
+
+def roles_payload(policy_path: Path, write: bool, plan_ends: Mapping[str, str]) -> Dict[str, Any]:
+    """Preview auto roles and renewal dates, optionally saving them to the user's copy."""
+    for provider, date in plan_ends.items():
+        if provider not in BUILTIN_PROVIDERS:
+            raise PlanError(f"unknown planEnds provider {provider!r}; choose from {', '.join(BUILTIN_PROVIDERS)}")
+        try:
+            dt.date.fromisoformat(date)
+        except (TypeError, ValueError) as error:
+            raise PlanError(f"planEnds.{provider} must be a valid YYYY-MM-DD date") from error
+    policy = load_policy(policy_path)
+    available = available_builtin_providers()
+    lead = routing.lead_family(os.environ, policy, available)
+    roles = auto_roles(lead, available, policy["providerOrder"])
+    payload = {"lead": lead, "roles": roles, "planEnds": dict(plan_ends)}
+    if write:
+        target = user_playbooks_path(policy_path)
+        if not target.is_file():
+            init_playbooks(policy_path, False)
+        text = read_playbooks(target)
+        role_map = "{" + ", ".join(f"{role}: [{', '.join(order)}]" for role, order in roles.items()) + "}"
+        updated, count = re.subn(r"(?m)^roles:[^\n]*$", f"roles: {role_map}", text, count=1)
+        if not count:
+            raise PlanError(f"{target} has no top-level `roles:` line; add `roles: {{}}`")
+        quota_block = re.search(r"(?m)^quota:[ \t]*(?:#[^\n]*)?\n[\s\S]*?(?=^[^\s#]|\Z)", updated)
+        # Keep renewal dates saved earlier; new ones replace only their provider.
+        saved = (parse_playbooks_yaml(text).get("quota") or {}).get("planEnds") or {}
+        merged = {**{str(key): str(value) for key, value in saved.items()}, **plan_ends}
+        payload["planEnds"] = merged
+        dates = "{" + ", ".join(f"{provider}: {json.dumps(date)}" for provider, date in merged.items()) + "}"
+        block, count = re.subn(r"(?m)^  planEnds:[^\n]*$", f"  planEnds: {dates}",
+                               quota_block.group() if quota_block else "", count=1)
+        if not count:
+            raise PlanError(f"{target} has no `planEnds:` line under `quota:`; add `  planEnds: {{}}` under `quota:`")
+        updated = updated[:quota_block.start()] + block + updated[quota_block.end():]
+        errors = playbook_structure_errors(parse_playbooks_yaml(updated))
+        if errors:
+            raise PlanError(f"cannot update playbooks at {target}: " + "; ".join(errors))
+        atomic_write_text(target, updated)
+    return payload
 
 
 USAGE_FILE = "alethe-usage.json"
@@ -2566,6 +2621,7 @@ def validate_plan(
     strategy_override: Optional[str] = None,
     policy_path: Optional[Path] = None,
     orchestration: Optional[Path] = None,
+    allow_strong: bool = False,
 ) -> Dict[str, Any]:
     settings = playbook_settings(policy_path)
     policy = validate_policy(policy or DEFAULT_POLICY)
@@ -2729,6 +2785,12 @@ def validate_plan(
                 f"worker {worker_id} cannot combine tier {tier} with an explicit model or effort"
             )
         role = optional_name(item.get("role"), f"worker {worker_id}.role")
+        worker_why = optional_note(item.get("why"), f"worker {worker_id}.why", NOTE_LIMITS["workerWhy"])
+        tier_note = None
+        if (mode == "write" and tier == "strong" and role not in STRONG_ROLES
+                and not allow_strong and not re.search(r"\buser\b", worker_why or "", re.IGNORECASE)):
+            tier = "standard"
+            tier_note = "strong reserved for review and fixes; ran on standard"
         resume = optional_name(item.get("resume"), f"worker {worker_id}.resume")
         if resume and isolate:
             raise PlanError(f"worker {worker_id} cannot combine resume with isolate")
@@ -2748,7 +2810,7 @@ def validate_plan(
         task = load_task(item, plan_path.parent, orchestration)
         normalized = {
             "id": worker_id,
-            "why": optional_note(item.get("why"), f"worker {worker_id}.why", NOTE_LIMITS["workerWhy"]),
+            "why": worker_why,
             "provider": requested_provider,
             "requestedProvider": requested_provider,
             "mode": mode,
@@ -2759,6 +2821,7 @@ def validate_plan(
             "model": model,
             "effort": effort,
             "tier": tier,
+            "tierNote": tier_note,
             "resume": resume,
             "mcp": mcp,
             "claudeSkills": claude_skills,
@@ -2940,13 +3003,15 @@ def run_git(
 ) -> bytes:
     try:
         result = internal_git(cwd, args, input_bytes, timeout)
+        if result.returncode != 0 and not result.stderr.strip():
+            result = internal_git(cwd, args, input_bytes, timeout)
     except subprocess.TimeoutExpired as error:
         raise PlanError(f"git {' '.join(args)} timed out after {timeout:g}s") from error
     except OSError as error:
         raise PlanError(f"cannot run git; install or repair git: {error}") from error
     if result.returncode != 0:
         message = result.stderr.decode("utf-8", errors="replace").strip()
-        raise PlanError(f"git {' '.join(args)} failed: {message}")
+        raise PlanError(f"git {' '.join(args)} failed (exit {result.returncode}): {message or 'no output'}")
     return result.stdout
 
 
@@ -3357,6 +3422,8 @@ def worker_environment(provider: str = "custom", trust: Optional[Dict[str, Any]]
         not re.search(r"(?:^|_)(TOKEN|KEY|SECRET|PASSWORD|CREDENTIALS)$", key, re.IGNORECASE)
         or key.upper().startswith(prefixes) or key.upper() in allowed)}
     environment[WORKER_ENV_FLAG] = "1"
+    environment.setdefault("PYTHONUTF8", "1")
+    environment.setdefault("PYTHONIOENCODING", "utf-8")
     return environment
 
 
@@ -6254,14 +6321,15 @@ def refuse_low_quota(workers: Sequence[Dict[str, Any]], policy_path: Path) -> No
 
 
 def detach_run(
-    plan_path: Path, run_dir: Optional[Path], policy_path: Path, strategy: Optional[str], allow_low_quota: bool = False
+    plan_path: Path, run_dir: Optional[Path], policy_path: Path, strategy: Optional[str], allow_low_quota: bool = False,
+    allow_strong: bool = False,
 ) -> Dict[str, Any]:
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
     orchestration = run_dir.parent if run_dir and (run_dir.parent / ORCHESTRATION_FILE).is_file() else None
     refresh_usage(policy_path)
     plan = validate_plan(read_json(plan_path), plan_path.resolve(), load_policy(policy_path), strategy,
-                         policy_path, orchestration)
+                         policy_path, orchestration, allow_strong=allow_strong)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if not allow_low_quota:
         refuse_low_quota(plan["workers"], policy_path)
@@ -6277,6 +6345,8 @@ def detach_run(
         args += ["--strategy", strategy]
     if allow_low_quota:
         args.append("--allow-low-quota")
+    if allow_strong:
+        args.append("--allow-strong")
     options: Dict[str, Any] = {"shell": False}
     if os.name == "nt":
         options["creationflags"] = (
@@ -6306,17 +6376,21 @@ def detach_run(
 
 
 def wait_payload(folder: Optional[Path], timeout: int) -> Dict[str, Any]:
-    if not 0 <= timeout <= MAX_WAIT_SECONDS:
-        raise PlanError(f"--timeout must be between 0 and {MAX_WAIT_SECONDS} seconds")
+    if timeout < 0:
+        raise PlanError("--timeout must be at least 0 seconds")
     paths = [folder] if folder is not None else []
     deadline = time.monotonic() + timeout
+    window_deadline = min(deadline, time.monotonic() + MAX_WAIT_SECONDS)
     while True:
         report = build_report(*report_target(paths))
         done = all(run["status"] != "running" for run in report["runs"])
-        remaining = deadline - time.monotonic()
+        current = time.monotonic()
+        remaining = deadline - current
         if done or remaining <= 0:
             return {**report, "done": done}
-        time.sleep(min(POLL_SECONDS, remaining))
+        if current >= window_deadline:
+            window_deadline = min(deadline, current + MAX_WAIT_SECONDS)
+        time.sleep(min(POLL_SECONDS, window_deadline - current))
 
 
 def run_batch(
@@ -6326,13 +6400,14 @@ def run_batch(
     strategy_override: Optional[str],
     background: bool = False,
     allow_low_quota: bool = False,
+    allow_strong: bool = False,
 ) -> int:
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
     orchestration = requested_run_dir.parent if requested_run_dir and (requested_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
     refresh_usage(policy_path)
     plan = validate_plan(read_json(plan_path), plan_path.resolve(), load_policy(policy_path),
-                         strategy_override, policy_path, orchestration)
+                         strategy_override, policy_path, orchestration, allow_strong=allow_strong)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if not (allow_low_quota or background):
         refuse_low_quota(plan["workers"], policy_path)
@@ -6500,6 +6575,7 @@ def plan_payload(
                 "command": Path(worker["command"]).stem if worker["provider"] == "custom" else None,
                 "switched": worker["provider"] != worker["requestedProvider"],
                 "routingNote": worker["routingNote"],
+                "tierNote": worker.get("tierNote"),
                 "tier": worker["tier"],
                 "model": worker["model"] or flag_value(custom_args, "--model"),
                 "effort": worker["effort"] or flag_value(custom_args, "--effort"),
@@ -6555,6 +6631,44 @@ def plan_payload(
         "quotaForecast": advisory["quotaForecast"],
         "warnings": plan_warnings(plan) + advisory["warnings"],
     }
+
+
+def render_plan_view(preview: Dict[str, Any], usage: Dict[str, Any], master: Optional[str]) -> str:
+    """Render a resolved dry-run preview and provider quota as Markdown."""
+    def cell(value: Any) -> str:
+        return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+    lines = [
+        f"**Playbook:** {cell(preview.get('playbook') or 'none')} · **Strategy:** {cell(preview['strategy'])}",
+        "",
+        "| Unit | AI | Model | Effort | Why |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for worker in preview["workers"]:
+        why = " — ".join(worker[key] for key in ("why", "routingNote", "tierNote") if worker.get(key))
+        provider = worker["provider"]
+        values = (worker["id"], PASSIVE_PROVIDER_LABELS.get(provider, provider),
+                  worker.get("model") or "default", worker.get("effort") or "default", why)
+        lines.append("| " + " | ".join(cell(value) for value in values) + " |")
+    lines += ["", "**Quota:**"]
+    for provider, reading in usage["providers"].items():
+        parts = []
+        known = []
+        for name, window in reading.get("windows", {}).items():
+            used = window.get("usedPercent")
+            parts.append(f"{name} {used:g}%" if used is not None else f"{name} unknown")
+            if used is not None:
+                known.append(window)
+        detail = " · ".join(parts) if parts else "unknown"
+        if known:
+            fullest = max(known, key=lambda window: window["usedPercent"])
+            reset = timestamp(fullest.get("resetsAt"))
+            if reset is not None:
+                detail += " (resets " + reset.astimezone().strftime("%a %H:%M") + ")"
+        lines.append(PASSIVE_PROVIDER_LABELS.get(provider, provider) + " " + detail)
+    if master is not None:
+        lines += ["", f"**Master keeps:** {master}"]
+    return "\n".join(lines) + "\n"
 
 
 def find_run_dirs(paths: Sequence[Path]) -> List[Path]:
@@ -6702,6 +6816,7 @@ def collect_run(run_dir: Path) -> Dict[str, Any]:
                 "label": intent.get("command") or provider,
                 "requestedProvider": intent.get("requestedProvider"),
                 "routingNote": intent.get("routingNote"),
+                "tierNote": intent.get("tierNote"),
                 "tier": intent.get("tier"),
                 "model": intent.get("model"),
                 "effort": intent.get("effort"),
@@ -7243,7 +7358,7 @@ def render_markdown(report: Dict[str, Any]) -> str:
             if worker["mark"]:
                 marked = f"Marked {worker['mark']}"
                 detail.append(marked + (f": {cell(worker['markWhy'])}." if worker["markWhy"] else "."))
-            notes = [note for note in (worker["modelNote"], worker["routingNote"]) if note]
+            notes = [note for note in (worker["modelNote"], worker["routingNote"], worker.get("tierNote")) if note]
             text = " ".join(detail) or "No result."
             if notes:
                 text += f" _({cell('; '.join(notes))})_"
@@ -7406,7 +7521,31 @@ def provider_logged_in(provider: str, launch: Optional[List[str]]) -> Optional[b
     return bool(re.search(r"source=(oauth|api)", output))
 
 
-def doctor_payload(policy_path: Path) -> Dict[str, Any]:
+KNOWN_KEY_ENV = {
+    "ANTHROPIC_API_KEY": "claude",
+    "OPENAI_API_KEY": "codex",
+    "GEMINI_API_KEY": "agy",
+    "GOOGLE_API_KEY": "agy",
+    "OPENROUTER_API_KEY": None,
+    "FREELLMAPI_API_KEY": "freellmapi",
+}
+
+
+def api_key_inventory(env: Mapping[str, str], available: Iterable[str]) -> Dict[str, Any]:
+    available = set(available)
+    present: List[str] = []
+    notes: List[str] = []
+    for name, family in KNOWN_KEY_ENV.items():
+        if not env.get(name, "").strip():
+            continue
+        present.append(name)
+        if family != "freellmapi" and (family is None or family not in available):
+            notes.append(f"{name} found; no worker uses it yet")
+    return {"present": present, "notes": notes}
+
+
+def doctor_payload(policy_path: Path, cwd: Optional[Path] = None) -> Dict[str, Any]:
+    cwd = mode_scope(Path.cwd()) if cwd is None else cwd.expanduser().resolve()
     python_ok = sys.version_info >= (3, 9)
     exists = policy_path.exists()
     policy: Optional[Dict[str, Any]] = None
@@ -7445,7 +7584,7 @@ def doctor_payload(policy_path: Path) -> Dict[str, Any]:
     return {
         "usage": usage,
         "usageSummary": usage_summary(usage),
-        "mode": mode_payload("show", Path.cwd(), None, None, [], False),
+        "mode": mode_payload("show", cwd, None, None, [], False),
         "skill": {"version": skill_version(), "path": str(Path(__file__).resolve().parent.parent)},
         "python": {"version": sys.version.split()[0], "ok": python_ok},
         "policyPath": str(policy_path),
@@ -7457,10 +7596,11 @@ def doctor_payload(policy_path: Path) -> Dict[str, Any]:
             "budget": policy["budget"] if policy else None,
         },
         "providers": providers,
+        "apiKeys": api_key_inventory(os.environ, installed),
         "freellmapi": free_status,
         "playbooks": playbooks,
         "installedProviders": installed,
-        "projectCommands": project_commands(Path.cwd()),
+        "projectCommands": project_commands(cwd),
         "hints": hints,
     }
 
@@ -7570,9 +7710,9 @@ def update_policy(args: argparse.Namespace, policy_path: Path) -> Dict[str, Any]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    reconfigure = getattr(sys.stdout, "reconfigure", None)
-    if reconfigure and (sys.stdout.encoding or "").lower().replace("-", "") != "utf8":
-        reconfigure(encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--version", action="version", version=f"alethe-orchestrate {skill_version() or 'unknown'}"
@@ -7594,6 +7734,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     profile_parser.add_argument("name", nargs="?", help="profile to make active in your playbooks copy")
     profile_parser.add_argument("--policy", type=Path)
+    roles_parser = subparsers.add_parser("roles", help="preview or save auto roles and subscription renewal dates")
+    roles_parser.add_argument("--write", action="store_true", help="update your playbooks copy")
+    roles_parser.add_argument("--plan-ends", nargs="+", default=[], metavar="PROVIDER=YYYY-MM-DD")
+    roles_parser.add_argument("--policy", type=Path)
     commands_parser = subparsers.add_parser(
         "commands", help="list the exact check commands detected for a project (agy allowCommands)"
     )
@@ -7608,6 +7752,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     probe_parser.add_argument("providers", nargs="*", choices=["codex", "claude", "agy", "kimi"])
     doctor_parser = subparsers.add_parser("doctor", help="check the environment and saved policy")
     doctor_parser.add_argument("--policy", type=Path)
+    doctor_parser.add_argument("--cwd", type=Path, help="project directory; defaults to the current Git root or directory")
     doctor_parser.add_argument("--no-refresh", action="store_true", help="skip refreshing stale quota readings")
     for command in ("usage", "models"):
         information_parser = subparsers.add_parser(command, help=f"show provider {command} as JSON")
@@ -7636,13 +7781,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     validate_parser.add_argument("plan", type=Path)
     validate_parser.add_argument("--policy", type=Path)
     validate_parser.add_argument("--strategy", choices=list(STRATEGIES))
+    validate_parser.add_argument("--allow-strong", action="store_true", help="allow strong-tier execution at the user's request")
     dry_run_parser = subparsers.add_parser(
         "dry-run", help="explain the strategy, providers, and budget a plan would use"
     )
     dry_run_parser.add_argument("plan", type=Path)
     dry_run_parser.add_argument("--policy", type=Path)
     dry_run_parser.add_argument("--strategy", choices=list(STRATEGIES))
+    dry_run_parser.add_argument("--allow-strong", action="store_true", help="allow strong-tier execution at the user's request")
     dry_run_parser.add_argument("--write", type=Path, help="save the resolved preview as JSON")
+    plan_view_parser = subparsers.add_parser("plan-view", help="show the resolved plan and quota as Markdown")
+    plan_view_parser.add_argument("plan", type=Path)
+    plan_view_parser.add_argument("--policy", type=Path)
+    plan_view_parser.add_argument("--strategy", choices=list(STRATEGIES))
+    plan_view_parser.add_argument("--allow-strong", action="store_true", help="allow strong-tier execution at the user's request")
+    plan_view_parser.add_argument("--master", help="work kept by the lead")
     run_parser = subparsers.add_parser("run", help="run a batch plan")
     run_parser.add_argument("plan", type=Path)
     run_parser.add_argument("--run-dir", type=Path)
@@ -7653,6 +7806,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     run_parser.add_argument("--policy", type=Path)
     run_parser.add_argument("--strategy", choices=list(STRATEGIES))
+    run_parser.add_argument("--allow-strong", action="store_true", help="allow strong-tier execution at the user's request")
     run_parser.add_argument(
         "--allow-low-quota", action="store_true", help="start workers past quota.stopAt; only after the user agrees"
     )
@@ -7678,9 +7832,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     status_parser.add_argument("--format", choices=["text", "json"], default="text")
     wait_parser = subparsers.add_parser("wait", help="wait for running waves to finish")
     wait_parser.add_argument("folder", nargs="?", type=Path)
-    wait_parser.add_argument("--timeout", type=int, default=DEFAULT_WAIT_SECONDS)
+    wait_parser.add_argument("--run-dir", type=Path, help="alias for folder")
+    wait_parser.add_argument("--timeout", type=int, default=DEFAULT_WAIT_SECONDS,
+                             help="seconds to wait, 0-540 per loop; larger values use repeated loops")
     new_parser = subparsers.add_parser("new", help="start an orchestration folder and make it the current one")
-    new_parser.add_argument("title")
+    new_parser.add_argument("title", nargs="?")
+    new_parser.add_argument("--title", dest="title_option", help="alias for the positional title")
     new_parser.add_argument("--playbook")
     new_parser.add_argument("--why")
     new_parser.add_argument("--lead", help="the CLI and model leading it, as provider:model, such as claude:opus")
@@ -7775,6 +7932,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
             print(json.dumps(profile_payload(policy_path, args.name), indent=2, ensure_ascii=False))
             return 0
+        if args.command == "roles":
+            policy_path = (args.policy or default_policy_path()).expanduser().resolve()
+            plan_ends = {}
+            for pair in args.plan_ends:
+                provider, separator, date = pair.partition("=")
+                if not separator:
+                    raise PlanError(f"expected provider=YYYY-MM-DD, got {pair!r}")
+                plan_ends[provider] = date
+            print(json.dumps(roles_payload(policy_path, args.write, plan_ends), indent=2, ensure_ascii=False))
+            return 0
         if args.command == "commands":
             cwd = args.cwd.expanduser().resolve()
             print(json.dumps({"cwd": str(cwd), "allowCommands": project_commands(cwd)}, indent=2, ensure_ascii=False))
@@ -7803,7 +7970,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "doctor":
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
             refresh = {} if args.no_refresh else refresh_usage(policy_path)
-            print(json.dumps({**doctor_payload(policy_path), "refresh": refresh}, indent=2, ensure_ascii=False))
+            print(json.dumps({**doctor_payload(policy_path, args.cwd), "refresh": refresh}, indent=2, ensure_ascii=False))
             return 0
         if args.command == "report":
             runs, folder = report_target(args.runs)
@@ -7833,10 +8000,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print("\n".join(usage_summary(usage_payload(policy_path, refresh=False))))
             return 0
         if args.command == "wait":
-            print(json.dumps(wait_payload(args.folder, args.timeout), indent=2, ensure_ascii=False))
+            if args.folder is not None and args.run_dir is not None:
+                raise PlanError("use either folder or --run-dir, not both")
+            folder = args.folder if args.folder is not None else args.run_dir
+            print(json.dumps(wait_payload(folder, args.timeout), indent=2, ensure_ascii=False))
             return 0
         if args.command == "new":
-            print(json.dumps(new_orchestration(args.title, args.playbook, args.why, args.lead), indent=2, ensure_ascii=False))
+            if args.title is not None and args.title_option is not None:
+                raise PlanError("use either the positional title or --title, not both")
+            title = args.title if args.title is not None else args.title_option
+            if title is None:
+                raise PlanError("new requires a positional title or --title TEXT")
+            print(json.dumps(new_orchestration(title, args.playbook, args.why, args.lead), indent=2, ensure_ascii=False))
             return 0
         if args.command == "list":
             entries = list_payload(max(1, args.limit))
@@ -7920,6 +8095,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 load_policy(policy_path),
                 args.strategy,
                 policy_path,
+                allow_strong=args.allow_strong,
             )
             summary = {
                 "valid": True,
@@ -7942,7 +8118,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             }
             print(json.dumps(summary, indent=2))
             return 0
-        if args.command == "dry-run":
+        if args.command in ("dry-run", "plan-view"):
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
             refresh_usage(policy_path)
             plan = validate_plan(
@@ -7951,9 +8127,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 load_policy(policy_path),
                 args.strategy,
                 policy_path,
+                allow_strong=args.allow_strong,
             )
             plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
             preview = plan_payload(plan, args.plan.resolve(), policy_path)
+            if args.command == "plan-view":
+                print(render_plan_view(preview, usage_payload(policy_path, refresh=False), args.master), end="")
+                return 0
             if args.write:
                 atomic_write_json(args.write, preview)
             print(
@@ -7973,11 +8153,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             folder = resolve_folder(None if args.into == "current" else Path(args.into))
             run_dir = next_wave_dir(folder, raw.get("phase") if isinstance(raw, dict) else None)
         if args.detach:
-            print(json.dumps(detach_run(args.plan, run_dir, policy_path, args.strategy, args.allow_low_quota)))
+            print(json.dumps(detach_run(args.plan, run_dir, policy_path, args.strategy, args.allow_low_quota,
+                                        allow_strong=args.allow_strong)))
             return 0
         if args._background and sys.stdin.buffer.read(1) != b"1":
             raise PlanError("detached launcher exited before preparing the run")
-        return run_batch(args.plan, run_dir, policy_path, args.strategy, args._background, args.allow_low_quota)
+        return run_batch(args.plan, run_dir, policy_path, args.strategy, args._background, args.allow_low_quota,
+                         allow_strong=args.allow_strong)
     except PlanError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
