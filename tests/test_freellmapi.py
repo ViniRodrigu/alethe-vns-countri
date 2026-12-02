@@ -194,6 +194,7 @@ class FreeLLMAPIWorkerTest(unittest.TestCase):
         self.status = 200
         self.model_status = {}
         self.delay = 0
+        self.model_delay = {}
         self.response = {
             "choices": [{"finish_reason": "stop", "message": {"content": "STATUS: DONE\nSUMMARY: Proposal"}}],
             "usage": {"prompt_tokens": 120, "completion_tokens": 30},
@@ -212,7 +213,7 @@ class FreeLLMAPIWorkerTest(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fixture.requests.append((self.path, self.headers["Authorization"], body))
-                time.sleep(fixture.delay)
+                time.sleep(fixture.model_delay.get(body["model"], fixture.delay))
                 self.send_response(fixture.model_status.get(body["model"], fixture.status))
                 if fixture.status == 307:
                     self.send_header("Location", "/unexpected")
@@ -282,6 +283,15 @@ class FreeLLMAPIWorkerTest(unittest.TestCase):
         result = self.invoke_auto()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([request[2]["model"] for request in self.requests], ["glm", "other"])
+
+    def test_main_retries_next_logical_model_on_timeout(self):
+        self.models_response = {"data": [
+            {"id": name, "available": True, "context_window": 32000} for name in ("slow", "fast")
+        ]}
+        self.model_delay = {"slow": 1.5}
+        result = self.invoke_auto("--timeout", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([request[2]["model"] for request in self.requests], ["slow", "fast"])
 
     def test_main_stops_after_three_retryable_failures(self):
         self.models_response = {"data": [

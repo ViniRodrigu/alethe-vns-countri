@@ -372,6 +372,9 @@ def main():
             print(f"FreeLLMAPI HTTP {code}", file=sys.stderr)
             return 1
         except (OSError, HTTPException) as error:
+            # A hung model is as unavailable as a 503: try the next candidate.
+            if is_timeout(error) and index + 1 < len(candidates):
+                continue
             # Windows may surface read timeouts as URLError or WinError 10060.
             print("FreeLLMAPI request timed out" if is_timeout(error)
                   else "FreeLLMAPI connection failed", file=sys.stderr)
