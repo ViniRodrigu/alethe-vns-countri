@@ -23,7 +23,7 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import handoff
@@ -7459,7 +7459,31 @@ def provider_logged_in(provider: str, launch: Optional[List[str]]) -> Optional[b
     return bool(re.search(r"source=(oauth|api)", output))
 
 
-def doctor_payload(policy_path: Path) -> Dict[str, Any]:
+KNOWN_KEY_ENV = {
+    "ANTHROPIC_API_KEY": "claude",
+    "OPENAI_API_KEY": "codex",
+    "GEMINI_API_KEY": "agy",
+    "GOOGLE_API_KEY": "agy",
+    "OPENROUTER_API_KEY": None,
+    "FREELLMAPI_API_KEY": "freellmapi",
+}
+
+
+def api_key_inventory(env: Mapping[str, str], available: Iterable[str]) -> Dict[str, Any]:
+    available = set(available)
+    present: List[str] = []
+    notes: List[str] = []
+    for name, family in KNOWN_KEY_ENV.items():
+        if not env.get(name, "").strip():
+            continue
+        present.append(name)
+        if family != "freellmapi" and (family is None or family not in available):
+            notes.append(f"{name} found; no worker uses it yet")
+    return {"present": present, "notes": notes}
+
+
+def doctor_payload(policy_path: Path, cwd: Optional[Path] = None) -> Dict[str, Any]:
+    cwd = mode_scope(Path.cwd()) if cwd is None else cwd.expanduser().resolve()
     python_ok = sys.version_info >= (3, 9)
     exists = policy_path.exists()
     policy: Optional[Dict[str, Any]] = None
@@ -7498,7 +7522,7 @@ def doctor_payload(policy_path: Path) -> Dict[str, Any]:
     return {
         "usage": usage,
         "usageSummary": usage_summary(usage),
-        "mode": mode_payload("show", Path.cwd(), None, None, [], False),
+        "mode": mode_payload("show", cwd, None, None, [], False),
         "skill": {"version": skill_version(), "path": str(Path(__file__).resolve().parent.parent)},
         "python": {"version": sys.version.split()[0], "ok": python_ok},
         "policyPath": str(policy_path),
@@ -7510,10 +7534,11 @@ def doctor_payload(policy_path: Path) -> Dict[str, Any]:
             "budget": policy["budget"] if policy else None,
         },
         "providers": providers,
+        "apiKeys": api_key_inventory(os.environ, installed),
         "freellmapi": free_status,
         "playbooks": playbooks,
         "installedProviders": installed,
-        "projectCommands": project_commands(Path.cwd()),
+        "projectCommands": project_commands(cwd),
         "hints": hints,
     }
 
@@ -7623,9 +7648,9 @@ def update_policy(args: argparse.Namespace, policy_path: Path) -> Dict[str, Any]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    reconfigure = getattr(sys.stdout, "reconfigure", None)
-    if reconfigure and (sys.stdout.encoding or "").lower().replace("-", "") != "utf8":
-        reconfigure(encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--version", action="version", version=f"alethe-orchestrate {skill_version() or 'unknown'}"
@@ -7661,6 +7686,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     probe_parser.add_argument("providers", nargs="*", choices=["codex", "claude", "agy", "kimi"])
     doctor_parser = subparsers.add_parser("doctor", help="check the environment and saved policy")
     doctor_parser.add_argument("--policy", type=Path)
+    doctor_parser.add_argument("--cwd", type=Path, help="project directory; defaults to the current Git root or directory")
     doctor_parser.add_argument("--no-refresh", action="store_true", help="skip refreshing stale quota readings")
     for command in ("usage", "models"):
         information_parser = subparsers.add_parser(command, help=f"show provider {command} as JSON")
@@ -7865,7 +7891,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "doctor":
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
             refresh = {} if args.no_refresh else refresh_usage(policy_path)
-            print(json.dumps({**doctor_payload(policy_path), "refresh": refresh}, indent=2, ensure_ascii=False))
+            print(json.dumps({**doctor_payload(policy_path, args.cwd), "refresh": refresh}, indent=2, ensure_ascii=False))
             return 0
         if args.command == "report":
             runs, folder = report_target(args.runs)
