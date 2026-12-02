@@ -206,6 +206,7 @@ ORCHESTRATION_BUDGET_FIELDS = ("maxCalls", "maxReportedCostUsd", "maxReportedTok
 ORCHESTRATION_BUDGET_FILE = "budget.json"
 MAX_BUDGET_CALLS = 64
 MODEL_TIERS = ("cheap", "standard", "strong")
+STRONG_ROLES = {"reviewer", "fixer"}
 MODEL_TIER_KEYS = ("cheap", "strong")
 COST_REPORTING_PROVIDERS = ("claude",)
 ARGUMENT_PROMPT_LIMIT = 30000 if os.name == "nt" else 100000
@@ -2566,6 +2567,7 @@ def validate_plan(
     strategy_override: Optional[str] = None,
     policy_path: Optional[Path] = None,
     orchestration: Optional[Path] = None,
+    allow_strong: bool = False,
 ) -> Dict[str, Any]:
     settings = playbook_settings(policy_path)
     policy = validate_policy(policy or DEFAULT_POLICY)
@@ -2729,6 +2731,12 @@ def validate_plan(
                 f"worker {worker_id} cannot combine tier {tier} with an explicit model or effort"
             )
         role = optional_name(item.get("role"), f"worker {worker_id}.role")
+        worker_why = optional_note(item.get("why"), f"worker {worker_id}.why", NOTE_LIMITS["workerWhy"])
+        tier_note = None
+        if (mode == "write" and tier == "strong" and role not in STRONG_ROLES
+                and not allow_strong and not re.search(r"\buser\b", worker_why or "", re.IGNORECASE)):
+            tier = "standard"
+            tier_note = "strong reserved for review and fixes; ran on standard"
         resume = optional_name(item.get("resume"), f"worker {worker_id}.resume")
         if resume and isolate:
             raise PlanError(f"worker {worker_id} cannot combine resume with isolate")
@@ -2748,7 +2756,7 @@ def validate_plan(
         task = load_task(item, plan_path.parent, orchestration)
         normalized = {
             "id": worker_id,
-            "why": optional_note(item.get("why"), f"worker {worker_id}.why", NOTE_LIMITS["workerWhy"]),
+            "why": worker_why,
             "provider": requested_provider,
             "requestedProvider": requested_provider,
             "mode": mode,
@@ -2759,6 +2767,7 @@ def validate_plan(
             "model": model,
             "effort": effort,
             "tier": tier,
+            "tierNote": tier_note,
             "resume": resume,
             "mcp": mcp,
             "claudeSkills": claude_skills,
@@ -6254,14 +6263,15 @@ def refuse_low_quota(workers: Sequence[Dict[str, Any]], policy_path: Path) -> No
 
 
 def detach_run(
-    plan_path: Path, run_dir: Optional[Path], policy_path: Path, strategy: Optional[str], allow_low_quota: bool = False
+    plan_path: Path, run_dir: Optional[Path], policy_path: Path, strategy: Optional[str], allow_low_quota: bool = False,
+    allow_strong: bool = False,
 ) -> Dict[str, Any]:
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
     orchestration = run_dir.parent if run_dir and (run_dir.parent / ORCHESTRATION_FILE).is_file() else None
     refresh_usage(policy_path)
     plan = validate_plan(read_json(plan_path), plan_path.resolve(), load_policy(policy_path), strategy,
-                         policy_path, orchestration)
+                         policy_path, orchestration, allow_strong=allow_strong)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if not allow_low_quota:
         refuse_low_quota(plan["workers"], policy_path)
@@ -6277,6 +6287,8 @@ def detach_run(
         args += ["--strategy", strategy]
     if allow_low_quota:
         args.append("--allow-low-quota")
+    if allow_strong:
+        args.append("--allow-strong")
     options: Dict[str, Any] = {"shell": False}
     if os.name == "nt":
         options["creationflags"] = (
@@ -6326,13 +6338,14 @@ def run_batch(
     strategy_override: Optional[str],
     background: bool = False,
     allow_low_quota: bool = False,
+    allow_strong: bool = False,
 ) -> int:
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
     orchestration = requested_run_dir.parent if requested_run_dir and (requested_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
     refresh_usage(policy_path)
     plan = validate_plan(read_json(plan_path), plan_path.resolve(), load_policy(policy_path),
-                         strategy_override, policy_path, orchestration)
+                         strategy_override, policy_path, orchestration, allow_strong=allow_strong)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if not (allow_low_quota or background):
         refuse_low_quota(plan["workers"], policy_path)
@@ -6500,6 +6513,7 @@ def plan_payload(
                 "command": Path(worker["command"]).stem if worker["provider"] == "custom" else None,
                 "switched": worker["provider"] != worker["requestedProvider"],
                 "routingNote": worker["routingNote"],
+                "tierNote": worker.get("tierNote"),
                 "tier": worker["tier"],
                 "model": worker["model"] or flag_value(custom_args, "--model"),
                 "effort": worker["effort"] or flag_value(custom_args, "--effort"),
@@ -6702,6 +6716,7 @@ def collect_run(run_dir: Path) -> Dict[str, Any]:
                 "label": intent.get("command") or provider,
                 "requestedProvider": intent.get("requestedProvider"),
                 "routingNote": intent.get("routingNote"),
+                "tierNote": intent.get("tierNote"),
                 "tier": intent.get("tier"),
                 "model": intent.get("model"),
                 "effort": intent.get("effort"),
@@ -7243,7 +7258,7 @@ def render_markdown(report: Dict[str, Any]) -> str:
             if worker["mark"]:
                 marked = f"Marked {worker['mark']}"
                 detail.append(marked + (f": {cell(worker['markWhy'])}." if worker["markWhy"] else "."))
-            notes = [note for note in (worker["modelNote"], worker["routingNote"]) if note]
+            notes = [note for note in (worker["modelNote"], worker["routingNote"], worker.get("tierNote")) if note]
             text = " ".join(detail) or "No result."
             if notes:
                 text += f" _({cell('; '.join(notes))})_"
@@ -7636,12 +7651,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     validate_parser.add_argument("plan", type=Path)
     validate_parser.add_argument("--policy", type=Path)
     validate_parser.add_argument("--strategy", choices=list(STRATEGIES))
+    validate_parser.add_argument("--allow-strong", action="store_true", help="allow strong-tier execution at the user's request")
     dry_run_parser = subparsers.add_parser(
         "dry-run", help="explain the strategy, providers, and budget a plan would use"
     )
     dry_run_parser.add_argument("plan", type=Path)
     dry_run_parser.add_argument("--policy", type=Path)
     dry_run_parser.add_argument("--strategy", choices=list(STRATEGIES))
+    dry_run_parser.add_argument("--allow-strong", action="store_true", help="allow strong-tier execution at the user's request")
     dry_run_parser.add_argument("--write", type=Path, help="save the resolved preview as JSON")
     run_parser = subparsers.add_parser("run", help="run a batch plan")
     run_parser.add_argument("plan", type=Path)
@@ -7653,6 +7670,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     run_parser.add_argument("--policy", type=Path)
     run_parser.add_argument("--strategy", choices=list(STRATEGIES))
+    run_parser.add_argument("--allow-strong", action="store_true", help="allow strong-tier execution at the user's request")
     run_parser.add_argument(
         "--allow-low-quota", action="store_true", help="start workers past quota.stopAt; only after the user agrees"
     )
@@ -7920,6 +7938,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 load_policy(policy_path),
                 args.strategy,
                 policy_path,
+                allow_strong=args.allow_strong,
             )
             summary = {
                 "valid": True,
@@ -7951,6 +7970,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 load_policy(policy_path),
                 args.strategy,
                 policy_path,
+                allow_strong=args.allow_strong,
             )
             plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
             preview = plan_payload(plan, args.plan.resolve(), policy_path)
@@ -7973,11 +7993,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             folder = resolve_folder(None if args.into == "current" else Path(args.into))
             run_dir = next_wave_dir(folder, raw.get("phase") if isinstance(raw, dict) else None)
         if args.detach:
-            print(json.dumps(detach_run(args.plan, run_dir, policy_path, args.strategy, args.allow_low_quota)))
+            print(json.dumps(detach_run(args.plan, run_dir, policy_path, args.strategy, args.allow_low_quota,
+                                        allow_strong=args.allow_strong)))
             return 0
         if args._background and sys.stdin.buffer.read(1) != b"1":
             raise PlanError("detached launcher exited before preparing the run")
-        return run_batch(args.plan, run_dir, policy_path, args.strategy, args._background, args.allow_low_quota)
+        return run_batch(args.plan, run_dir, policy_path, args.strategy, args._background, args.allow_low_quota,
+                         allow_strong=args.allow_strong)
     except PlanError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
