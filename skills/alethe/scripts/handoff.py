@@ -57,15 +57,11 @@ def continuation_brief(task: str, handoff: Mapping[str, Any]) -> str:
     if handoff.get("diffTruncated"):
         parts.append("The previous diff is larger than 200 KB; read it with git diff.")
     elif handoff.get("diff") is not None:
-        parts.append("```diff
-" + handoff["diff"] + "
-```")
+        parts.append("```diff\n" + handoff["diff"] + "\n```")
 
     last_message = handoff.get("lastMessage", "")
     if last_message:
-        parts.extend(("Last message from the previous attempt:", "```
-" + last_message + "
-```"))
+        parts.extend(("Last message from the previous attempt:", "```\n" + last_message + "\n```"))
     return "\n\n".join(parts)
 
 
@@ -74,7 +70,5 @@ def restart_brief(task: str, acceptance_tail: str) -> str:
         task,
         "## Clean restart",
         "A continued attempt failed its acceptance check, so this checkout was reset to the unit's starting commit. Start the unit over from the task above. Acceptance output:",
-        "```
-" + acceptance_tail + "
-```",
+        "```\n" + acceptance_tail + "\n```",
     ))
