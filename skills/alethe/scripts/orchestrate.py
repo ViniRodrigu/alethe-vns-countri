@@ -305,6 +305,7 @@ Runtime contract:
 - Work only on this assigned unit and only inside the stated scope.
 - Do not delegate, spawn subagents, or launch another agent CLI.
 - Do not commit, push, tag, release, or open a pull request.
+- On Windows read text files as UTF-8 (`Get-Content -Encoding UTF8` or Python with `encoding='utf-8'`).
 - End with a concise handoff: outcome, evidence, files changed, checks run, failures, and risks.
 - Finish with a line `STATUS: DONE`, `STATUS: DONE_WITH_CONCERNS`, `STATUS: BLOCKED` or
   `STATUS: NEEDS_CONTEXT`, then a line `SUMMARY: <one sentence>`. Use BLOCKED or NEEDS_CONTEXT
@@ -2949,13 +2950,15 @@ def run_git(
 ) -> bytes:
     try:
         result = internal_git(cwd, args, input_bytes, timeout)
+        if result.returncode != 0 and not result.stderr.strip():
+            result = internal_git(cwd, args, input_bytes, timeout)
     except subprocess.TimeoutExpired as error:
         raise PlanError(f"git {' '.join(args)} timed out after {timeout:g}s") from error
     except OSError as error:
         raise PlanError(f"cannot run git; install or repair git: {error}") from error
     if result.returncode != 0:
         message = result.stderr.decode("utf-8", errors="replace").strip()
-        raise PlanError(f"git {' '.join(args)} failed: {message}")
+        raise PlanError(f"git {' '.join(args)} failed (exit {result.returncode}): {message or 'no output'}")
     return result.stdout
 
 
@@ -3366,6 +3369,8 @@ def worker_environment(provider: str = "custom", trust: Optional[Dict[str, Any]]
         not re.search(r"(?:^|_)(TOKEN|KEY|SECRET|PASSWORD|CREDENTIALS)$", key, re.IGNORECASE)
         or key.upper().startswith(prefixes) or key.upper() in allowed)}
     environment[WORKER_ENV_FLAG] = "1"
+    environment.setdefault("PYTHONUTF8", "1")
+    environment.setdefault("PYTHONIOENCODING", "utf-8")
     return environment
 
 
@@ -6318,17 +6323,21 @@ def detach_run(
 
 
 def wait_payload(folder: Optional[Path], timeout: int) -> Dict[str, Any]:
-    if not 0 <= timeout <= MAX_WAIT_SECONDS:
-        raise PlanError(f"--timeout must be between 0 and {MAX_WAIT_SECONDS} seconds")
+    if timeout < 0:
+        raise PlanError("--timeout must be at least 0 seconds")
     paths = [folder] if folder is not None else []
     deadline = time.monotonic() + timeout
+    window_deadline = min(deadline, time.monotonic() + MAX_WAIT_SECONDS)
     while True:
         report = build_report(*report_target(paths))
         done = all(run["status"] != "running" for run in report["runs"])
-        remaining = deadline - time.monotonic()
+        current = time.monotonic()
+        remaining = deadline - current
         if done or remaining <= 0:
             return {**report, "done": done}
-        time.sleep(min(POLL_SECONDS, remaining))
+        if current >= window_deadline:
+            window_deadline = min(deadline, current + MAX_WAIT_SECONDS)
+        time.sleep(min(POLL_SECONDS, window_deadline - current))
 
 
 def run_batch(
@@ -7766,9 +7775,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     status_parser.add_argument("--format", choices=["text", "json"], default="text")
     wait_parser = subparsers.add_parser("wait", help="wait for running waves to finish")
     wait_parser.add_argument("folder", nargs="?", type=Path)
-    wait_parser.add_argument("--timeout", type=int, default=DEFAULT_WAIT_SECONDS)
+    wait_parser.add_argument("--run-dir", type=Path, help="alias for folder")
+    wait_parser.add_argument("--timeout", type=int, default=DEFAULT_WAIT_SECONDS,
+                             help="seconds to wait, 0-540 per loop; larger values use repeated loops")
     new_parser = subparsers.add_parser("new", help="start an orchestration folder and make it the current one")
-    new_parser.add_argument("title")
+    new_parser.add_argument("title", nargs="?")
+    new_parser.add_argument("--title", dest="title_option", help="alias for the positional title")
     new_parser.add_argument("--playbook")
     new_parser.add_argument("--why")
     new_parser.add_argument("--lead", help="the CLI and model leading it, as provider:model, such as claude:opus")
@@ -7921,10 +7933,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print("\n".join(usage_summary(usage_payload(policy_path, refresh=False))))
             return 0
         if args.command == "wait":
-            print(json.dumps(wait_payload(args.folder, args.timeout), indent=2, ensure_ascii=False))
+            if args.folder is not None and args.run_dir is not None:
+                raise PlanError("use either folder or --run-dir, not both")
+            folder = args.folder if args.folder is not None else args.run_dir
+            print(json.dumps(wait_payload(folder, args.timeout), indent=2, ensure_ascii=False))
             return 0
         if args.command == "new":
-            print(json.dumps(new_orchestration(args.title, args.playbook, args.why, args.lead), indent=2, ensure_ascii=False))
+            if args.title is not None and args.title_option is not None:
+                raise PlanError("use either the positional title or --title, not both")
+            title = args.title if args.title is not None else args.title_option
+            if title is None:
+                raise PlanError("new requires a positional title or --title TEXT")
+            print(json.dumps(new_orchestration(title, args.playbook, args.why, args.lead), indent=2, ensure_ascii=False))
             return 0
         if args.command == "list":
             entries = list_payload(max(1, args.limit))

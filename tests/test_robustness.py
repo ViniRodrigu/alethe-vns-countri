@@ -368,11 +368,10 @@ class RobustnessTest(unittest.TestCase):
             if process.poll() is None:
                 r.stop_process_tree(process)
 
-    def test_wait_rejects_out_of_range_timeout(self):
-        for timeout in (-1, 541):
-            code, _, err = self.call("wait", self.root, "--timeout", timeout)
-            self.assertEqual(code, 2)
-            self.assertIn("--timeout must be between", err)
+    def test_wait_rejects_negative_timeout(self):
+        code, _, err = self.call("wait", self.root, "--timeout", -1)
+        self.assertEqual(code, 2)
+        self.assertIn("--timeout must be at least 0", err)
 
     def test_detached_cli_survives_launcher_exit(self):
         run = self.root / "launcher"
