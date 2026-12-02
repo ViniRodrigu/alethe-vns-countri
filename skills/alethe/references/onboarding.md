@@ -36,10 +36,13 @@ find out; skip answers already given or saved in the policy, playbooks or prices
    database name into the skill; project settings stay in the project (`.env.testing`,
    `phpunit.xml`). Claude Code may refuse to write permission files for other AIs on the user's
    machine; give the user the command to run instead.
-9. For a route such as 9router, record whether it is installed and running and which CLIs the user
-   wants it to carry. A route is a separate diagram node, not a worker. Inspect the app
-   configuration or environment before calling it active, and never start, install or reconfigure
-   it.
+9. `doctor` detects a local FreeLLMAPI app and reports whether it is installed, running and has a
+   key. If `hasKey` is false, give the user
+   `[Environment]::SetEnvironmentVariable('FREELLMAPI_API_KEY','<paste>','User')` to run in
+   PowerShell. Do not handle or display the key. For routes such as 9router, record
+   whether they are installed and running and which CLIs the user wants them to carry. A route is
+   a separate diagram node, not a worker. Inspect app configuration or the environment before
+   calling a route active, and never start, install or reconfigure it.
 
 ## 2. Build three profiles
 

@@ -1,91 +1,71 @@
 # FreeLLMAPI proposal workers
 
-The optional adapter targets [tashfeenahmed/freellmapi](https://github.com/tashfeenahmed/freellmapi)
-using its [OpenAI-compatible API](https://github.com/tashfeenahmed/freellmapi/blob/main/docs/en/api/01-rest-api.md).
-It sends one non-streaming `POST /v1/chat/completions` request with a bearer key. It reads
-the approved worker brief from stdin and returns a proposal through the existing custom CLI
-result format. It supplies no model tools and does not read source files or run the proposal.
+Alethe can use a running [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) app as a free
+proposal provider for bounded mechanical units. The adapter uses its OpenAI-compatible API and
+returns proposals through Alethe's custom worker interface. It supplies no model tools; Alethe
+provides the current contents of allowed files in the brief and applies the returned proposal in
+the isolated worktree.
 
 ## What to send
 
-Send chores with an acceptance check the lead can run alone: a mechanical edit from an exact list
-of changes, fixtures and test data, a test log summary, data extraction, text variants and
-translation, or a first test draft from given names and assertions. Keep planning, decisions,
-review, debugging, multi-file integration and framework API work with paid models. Treat the
-proposal's `STATUS:` as a claim: apply it in a worktree whose worker has `allowedPaths` and
-`acceptance` (see [operations.md](operations.md#operator-guards)), or apply it yourself and run
-the check, and decide by the exit code.
+Use `provider: "freellmapi"` only for a unit with a clear acceptance check: a mechanical edit from
+an exact list, fixtures and test data, data extraction, text variants or translation, or a first
+test draft from given names and assertions. Keep planning, decisions, review, debugging,
+multi-file integration and framework API work with paid models. The free result remains a
+proposal: Alethe applies it in the isolated worktree and runs the acceptance check. On
+`invalid_output`, `acceptance_failed`, `rate_limited`, `error` or `timed_out`, the runner makes one
+fresh attempt on an available paid provider at the `cheap` tier.
 
-## Configure a route
+## Configure the app and key
 
-Set these variables in the shell or launcher that starts the skill:
+`doctor` detects the app from its configuration file and probes the configured local port. The
+default config location is `%APPDATA%\FreeLLMAPI\config.json` on Windows,
+`~/Library/Application Support/FreeLLMAPI/config.json` on macOS, and
+`$XDG_CONFIG_HOME/FreeLLMAPI/config.json` (or `~/.config/FreeLLMAPI/config.json`) on Linux.
+`FREELLMAPI_BASE_URL` can override the detected API base URL, which must end in `/v1` and use
+HTTPS or loopback HTTP. To point detection at a nonstandard config location, set
+`ALETHE_FREELLMAPI_CONFIG` to its `config.json` path.
 
-| Variable | Value |
-| --- | --- |
-| `FREELLMAPI_BASE_URL` | The installation's API base URL ending in `/v1`. The documented local example is `http://localhost:3001/v1`. |
-| `FREELLMAPI_API_KEY` | Unified key from the FreeLLMAPI instance, supplied through your local secret storage. |
-| `FREELLMAPI_MODEL` | An explicit model ID that has capacity for the task. |
+Set `FREELLMAPI_API_KEY` in the environment that starts Alethe. On Windows PowerShell, save it
+for the current user with:
 
-Use `GET /v1/models?available=true` with the same bearer key to check readiness. Confirm a
-model's context, output and rate limits in the instance or [model catalog](https://freellmapi.co/models).
-Limits and availability depend on the model, upstream account and configured keys. Allow
-`FREELLMAPI_API_KEY` in the Alethe policy's `trust.workerEnv` for this run. Use a run-specific
-policy and provide the variable only to the process launching the dedicated proposal wave.
-Keep secrets out of plans, command arguments and handoffs. Approval must cover the FreeLLMAPI
-instance and the upstream providers its configuration can send the brief to.
-
-## Run a proposal
-
-Use the local skill runner. The example runs from a Git checkout with a commit, with
-`proposal.json` in its root. Use the absolute path to your installed adapter script.
-The numbers are smoke-test examples. Replace them with the model's verified context limit,
-the output cap needed for the task, and your estimate for the entire input including the
-worker contract. The check uses your estimate and is independent of provider tokenization.
-
-```json
-{
-  "version": 1,
-  "strategy": "economy",
-  "budget": { "maxCalls": 1 },
-  "workers": [
-    {
-      "id": "proposal",
-      "provider": "custom",
-      "mode": "write",
-      "isolate": true,
-      "cwd": ".",
-      "command": "python",
-      "args": [
-        "C:/path/to/skills/alethe/scripts/freellmapi.py",
-        "--approved-context", "--input-tokens", "1000", "--context-tokens", "8192",
-        "--max-output-tokens", "256", "--timeout", "45"
-      ],
-      "promptTransport": "stdin",
-      "outputFormat": "json",
-      "timeoutSeconds": 60,
-      "task": "Smoke test with fictional data. Explain why Python lower() alone does not remove leading spaces. Return a concise result."
-    }
-  ]
-}
+```powershell
+[Environment]::SetEnvironmentVariable('FREELLMAPI_API_KEY','<paste>','User')
 ```
 
-For this plan, an optional run-specific policy file named `proposal-policy.json` can contain
-`{"trust":{"workerEnv":["FREELLMAPI_API_KEY"]}}`. Use these commands:
+Close and reopen the shell or application after setting a persistent user variable. `doctor`
+reports whether the app is installed, running and has a key; it never displays the key. The key
+is passed only to the worker process through `trust.workerEnv`. Approval must cover the
+FreeLLMAPI instance and the upstream providers its configuration can send the brief to.
 
-```text
-python skills/alethe/scripts/orchestrate.py dry-run proposal.json --policy proposal-policy.json
-python skills/alethe/scripts/orchestrate.py run proposal.json --policy proposal-policy.json
-python skills/alethe/scripts/orchestrate.py report
-```
+## Guard rails and model choice
 
-The plan uses a disposable worktree because the runner requires write mode for unclassified
-custom adapters. For a real proposal, use `taskFile` in place of `task` when the approved
-brief is long. Include the authorized code excerpts or sanitized logs, the deliverable and
-acceptance checks. Read `outcome.json` and the summary first, then open `result.md` for the
-proposal as needed. Validate a returned patch with `git apply --check` and execute the checks
-locally before accepting. The report counts tokens returned in API usage where available.
+A FreeLLMAPI plan unit must set `mode: "write"`, `isolate: true`, an `acceptance` command, and
+between one and three `allowedPaths`. Its complete brief is capped at 6,000 estimated tokens,
+counted as `ceil(characters / 4)`. This includes the appended `## Current files` section: each
+allowed existing file is included with its current contents, and each missing file is identified
+as `<path> (new file)`.
 
-On HTTP 429, timeout, or an unusable proposal, record the outcome and stay within a two-call
-orchestration budget for the unit. Use a second wave for one targeted correction or for
-reassignment. Account for retries or fallback performed internally by the router if its own
-usage records are available, since one Alethe call can take more than one upstream attempt.
+Alethe asks the app for available logical models through `GET /v1/models?available=true`; it does
+not choose from the SQLite `models` table's per-platform rows. It uses the app's rank and context
+information, with the local database used for matching upstream ranks and daily token usage when
+available. Candidates must have a context window of at least twice the sum of the estimated
+input and the 2,048-token output allowance. Models for OCR, embeddings, speech, images and vision are excluded,
+as are candidates whose tracked daily token limit is already reached. The worker does not pin a
+`FREELLMAPI_MODEL`: it tries up to three candidates in rank order and moves to the next after
+HTTP 500, 502, 503, 504 or 429, or a request timeout.
+
+## Proposal format and acceptance
+
+The model should return each changed or new file as a complete file in a fenced block beginning
+with ```` ```file:<path> ````. Alethe validates every returned path against `allowedPaths` before
+writing any file; absolute paths and paths containing `..` are rejected. The worker folder keeps
+`proposal.files.json`, and the reported diff is captured from git. A fenced `diff` block is also
+accepted as a fallback and applied with `git apply --recount`. Missing or invalid output fails as
+`invalid_output` and triggers the one-time paid `cheap` escalation. The runner then checks scope
+and runs `acceptance`; inspect the resulting diff and evidence before integrating the work.
+
+The automatic `provider: "auto"` route never selects FreeLLMAPI. Name `freellmapi` explicitly in
+the plan for an eligible unit. Keep the brief limited to the approved material: its text and the
+current contents of the listed paths are sent to the configured app and may be routed to its
+upstream providers.

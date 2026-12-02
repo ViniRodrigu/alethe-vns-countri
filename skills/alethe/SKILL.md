@@ -286,6 +286,8 @@ does. Stop a wave that is no longer useful with `stop`; workers that already ran
 3. Run `scripts/orchestrate.py probe` and use only available providers. Read
    [references/providers.md](references/providers.md) when using Agy, Kimi, resuming a worker, or
    adding a custom CLI.
+   Mechanical units with a clear acceptance check may use `provider: "freellmapi"` for free; never
+   use it for planning, review or debugging.
 4. Give writers disjoint ownership. Use an isolated worktree for concurrent writers; a single
    writer may use the main checkout when existing user changes are preserved.
 5. Create a version-1 plan JSON outside the repository. `scripts/orchestrate.py scaffold

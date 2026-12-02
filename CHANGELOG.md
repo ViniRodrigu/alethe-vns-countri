@@ -3,6 +3,12 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 32 stage 3
+
+- Mechanical units can explicitly use the local FreeLLMAPI app as a free proposal provider, with
+  bounded paths and briefs, automatic proposal application and one paid `cheap` escalation on
+  failure. `doctor` detects the app and reports whether its key is configured.
+
 ## 32 stage 2
 
 - A write unit that hits a provider usage limit continues on the next provider with a handoff
