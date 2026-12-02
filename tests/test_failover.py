@@ -351,6 +351,115 @@ class QuotaFailoverTest(Base):
         self.assertEqual(worker["provider"], "agy")
         self.assertEqual(worker["routingNote"], "agy quota unknown; no provider has fresh headroom")
 
+    def run_handoff_fixture(self, behavior="continue", isolate=True, quota_low=False):
+        self.set_policy(order=("codex", "claude"))
+        repo = self.root / "repo"
+        repo.mkdir()
+        for args in (("init", "-q"), ("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                    "commit", "--allow-empty", "-qm", "fixture")):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        if quota_low:
+            self.reading("codex", 97)
+        fake = self.root / "handoff_cli.py"
+        fake.write_text('''
+import json, sys
+from pathlib import Path
+provider, result, behavior = sys.argv[1:]
+prompt = sys.stdin.read()
+if provider == "codex":
+    Path("a.txt").write_text("partial", encoding="utf-8")
+    sys.stderr.write("You've hit your usage limit.\\n")
+    sys.exit(1)
+if behavior == "quota_low":
+    Path("a.txt").write_text("fresh", encoding="utf-8")
+    Path("b.txt").write_text("done", encoding="utf-8")
+elif behavior == "always_bad":
+    Path("bad.txt").write_text("bad", encoding="utf-8")
+elif behavior == "restart" and "## Previous attempt" in prompt:
+    Path("bad.txt").write_text("bad", encoding="utf-8")
+elif behavior == "restart":
+    assert "## Clean restart" in prompt
+    assert not Path("a.txt").exists() and not Path("bad.txt").exists()
+    Path("a.txt").write_text("fresh", encoding="utf-8")
+    Path("b.txt").write_text("done", encoding="utf-8")
+else:
+    assert Path("a.txt").exists()
+    assert "## Previous attempt (codex:" in prompt
+    Path("b.txt").write_text("done", encoding="utf-8")
+Path("prompt.txt").write_text(prompt, encoding="utf-8")
+Path(result).write_text("STATUS: DONE\\nSUMMARY: Finished.", encoding="utf-8")
+print(json.dumps({"type": "result", "subtype": "success", "result": "STATUS: DONE\\nSUMMARY: Finished."}))
+''', encoding="utf-8")
+        path = self.plan("handoff-plan", mode="write", isolate=isolate, cwd=str(repo), task="Finish the fixture.",
+                         acceptance={"command": sys.executable, "args": ["-c",
+                             "from pathlib import Path; assert Path('a.txt').exists() and Path('b.txt').exists()"]})
+        workers = self.root / "handoff-run" / "workers"
+
+        def invocation(worker, cwd, worker_dir, *args):
+            result = worker_dir / "result.md"
+            return [sys.executable, str(fake), worker["provider"], str(result),
+                    "quota_low" if quota_low else behavior], True, "jsonl", result
+
+        # Let the first worker hit stopAt at runtime rather than during plan routing.
+        with mock.patch.object(runner, "build_invocation", side_effect=invocation), \
+                mock.patch.object(runner, "apply_quota_failover", side_effect=lambda workers, *a: workers), \
+                mock.patch.object(runner, "refuse_low_quota"):
+            code, _, err = self.call("run", path, "--run-dir", workers.parent, "--policy", self.policy)
+        outcome = json.loads((workers / "unit" / "outcome.json").read_text(encoding="utf-8"))
+        return code, err, outcome, workers, repo
+
+    def test_isolated_unit_continues_in_the_same_worktree_after_usage_limit(self):
+        code, err, outcome, workers, _ = self.run_handoff_fixture()
+        self.assertEqual(code, 0, err)
+        self.assertEqual((outcome["status"], outcome["provider"]), ("succeeded", "claude"))
+        first = json.loads((workers / "unit.attempt-1-codex" / "outcome.json").read_text(encoding="utf-8"))
+        self.assertEqual(outcome["worktree"], first["worktree"])
+        patch = (workers / "unit" / "diff.patch").read_text(encoding="utf-8")
+        self.assertIn("a.txt", patch)
+        self.assertIn("b.txt", patch)
+        prompt = (Path(outcome["worktree"]) / "prompt.txt").read_text(encoding="utf-8")
+        self.assertIn("## Previous attempt (codex:", prompt)
+        self.assertIn("- a.txt", prompt)
+        package = json.loads((workers / "unit.handoff-1.json").read_text(encoding="utf-8"))
+        self.assertIn("a.txt", package["touched"])
+        self.assertTrue(outcome["failover"][0]["continued"])
+
+    def test_continued_attempt_that_fails_acceptance_restarts_clean_once(self):
+        code, err, outcome, workers, _ = self.run_handoff_fixture("restart")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(outcome["status"], "succeeded")
+        self.assertTrue((workers / "unit.attempt-2-claude-continued" / "outcome.json").is_file())
+        self.assertTrue(outcome["failover"][-1]["restarted"])
+        prompt = (workers / "unit" / "prompt.txt").read_text(encoding="utf-8")
+        self.assertTrue(prompt.startswith("Finish the fixture."))
+        self.assertNotIn("## Previous attempt", prompt)
+        self.assertIn("## Clean restart", prompt)
+
+    def test_restart_happens_only_once(self):
+        _, _, outcome, workers, _ = self.run_handoff_fixture("always_bad")
+        self.assertEqual((outcome["status"], outcome["failureKind"]), ("failed", "acceptance_failed"))
+        self.assertEqual(sum(bool(step.get("restarted")) for step in outcome["failover"]), 1)
+        self.assertTrue((workers / "unit.attempt-2-claude-continued" / "outcome.json").is_file())
+        self.assertEqual(len(list(workers.glob("unit.attempt-*"))), 2)
+
+    def test_non_isolated_unit_gets_handoff_without_reset(self):
+        with mock.patch.object(runner, "run_git", wraps=runner.run_git) as git:
+            code, err, outcome, workers, repo = self.run_handoff_fixture(isolate=False)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(outcome["status"], "succeeded")
+        self.assertTrue((repo / "a.txt").is_file())
+        self.assertTrue((workers / "unit.handoff-1.json").is_file())
+        self.assertFalse(any(call.args[1][0] in ("reset", "clean") for call in git.call_args_list))
+
+    def test_quota_low_skip_builds_no_handoff(self):
+        code, err, outcome, workers, _ = self.run_handoff_fixture(quota_low=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(outcome["status"], "succeeded")
+        self.assertEqual(outcome["provider"], "claude")
+        self.assertFalse(list(workers.glob("*.handoff-*.json")))
+        self.assertNotIn("continued", outcome["failover"][0])
+        self.assertEqual(outcome["failover"][0]["reason"], "codex reached quota.stopAt before it started")
+
     def test_a_unit_that_hits_its_usage_limit_mid_run_finishes_on_the_next_provider(self):
         self.set_policy()
         fake = self.root / "fake.py"

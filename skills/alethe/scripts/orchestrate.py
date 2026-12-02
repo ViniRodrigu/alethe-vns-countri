@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import handoff
 import quota
 import routing
 
@@ -4294,11 +4295,48 @@ def run_worker_with_failover(
     """Run a unit; with providerSwitch automatic, move it to the next provider when its quota runs out."""
     tried: List[str] = []
     attempts: List[Dict[str, Any]] = list(worker.get("failover") or [])
+    original_task = worker.get("originalTask") or worker["task"]
+    worker = {**worker, "originalTask": original_task}
+    restarted = False
+    handoff_error: Optional[str] = None
     attempt = 0
     while True:
         outcome = run_worker(worker, run_id if not attempt else f"{run_id}-r{attempt}", run_dir, state,
                              help_cache, help_lock, registry, tracker, checkouts)
-        if outcome.get("failureKind") not in QUOTA_FAILURES or (run_dir / STOP_FILE).exists():
+        if (run_dir / STOP_FILE).exists():
+            break
+        if (worker.get("continued") and worker["isolate"]
+                and outcome.get("failureKind") == "acceptance_failed" and not restarted):
+            attempt += 1
+            worker_dir = run_dir / "workers" / worker["id"]
+            keep = run_dir / "workers" / f"{worker['id']}.attempt-{attempt}-{worker['provider']}-continued"
+            try:
+                os.replace(worker_dir, keep)
+            except OSError as error:
+                handoff_error = str(error)
+                break
+            restarted = True
+            restart = {**worker, "continued": False, "restarted": True}
+            try:
+                wt = Path(outcome["worktree"]) if outcome.get("worktree") else None
+                if wt is None or not wt.is_dir():
+                    raise PlanError("continued attempt has no isolated worktree to reset")
+                run_git(wt, ["reset", "--hard", "HEAD"])
+                run_git(wt, ["clean", "-fd"])
+                restart.update(reuseWorktree=str(wt), task=handoff.restart_brief(
+                    original_task, (outcome.get("acceptance") or {}).get("tail", "")))
+            except (OSError, PlanError) as error:
+                handoff_error = str(error)
+                outcome["handoffError"] = handoff_error
+                atomic_write_json(keep / "outcome.json", outcome)
+                restart.pop("reuseWorktree", None)
+                restart["task"] = original_task
+            attempts = [*attempts, {"from": worker["provider"], "to": worker["provider"],
+                                   "reason": "continued attempt failed acceptance; clean restart",
+                                   "restarted": True, "at": now_iso()}]
+            worker = {**restart, "failover": attempts}
+            continue
+        if outcome.get("failureKind") not in QUOTA_FAILURES:
             break
         tried.append(worker["provider"])
         try:
@@ -4320,16 +4358,43 @@ def run_worker_with_failover(
             break
         reason = f"{worker['provider']} stopped on its usage limit" if outcome["failureKind"] == "rate_limited" else (
             f"{worker['provider']} reached quota.stopAt before it started")
-        task = worker["task"]
-        if outcome["failureKind"] == "rate_limited" and worker["mode"] == "write" and not worker["isolate"]:
-            task += (f"\n\nA previous attempt on {worker['provider']} stopped at its usage limit and may have left "
-                     "partial edits in this checkout. Read `git status` and `git diff` first and continue from them.")
-        worker = {**moved_worker(worker, target, reason, policy, settings), "task": task}
+        next_worker = {**moved_worker(worker, target, reason, policy, settings),
+                       "task": original_task, "continued": False}
+        next_worker.pop("reuseWorktree", None)
+        if outcome["failureKind"] == "rate_limited" and worker["mode"] == "write" and not restarted:
+            try:
+                def read_attempt(name: str) -> Optional[str]:
+                    try:
+                        return (keep / name).read_text(encoding="utf-8", errors="replace")
+                    except FileNotFoundError:
+                        return None
+
+                package = handoff.build_handoff(worker["provider"], reason, read_attempt("diff.patch"),
+                                                read_attempt("status.txt") or "", read_attempt("result.md"))
+                package_path = run_dir / "workers" / f"{worker['id']}.handoff-{attempt}.json"
+                atomic_write_json(package_path, package)
+                if worker["isolate"] and outcome.get("worktree") and Path(outcome["worktree"]).is_dir():
+                    next_worker["reuseWorktree"] = outcome["worktree"]
+                next_worker.update(task=handoff.continuation_brief(original_task, package), continued=True)
+                next_worker["failover"][-1].update(continued=True, handoff=str(package_path))
+            except (OSError, PlanError) as error:
+                handoff_error = str(error)
+                outcome["handoffError"] = handoff_error
+                atomic_write_json(keep / "outcome.json", outcome)
+                next_worker.pop("reuseWorktree", None)
+                if not worker["isolate"]:
+                    next_worker["task"] += (
+                        f"\n\nA previous attempt on {worker['provider']} stopped at its usage limit and may have left "
+                        "partial edits in this checkout. Read `git status` and `git diff` first and continue from them.")
+        worker = next_worker
         attempts = worker["failover"]
-    if attempts:
+    if handoff_error is not None:
+        outcome["handoffError"] = handoff_error
+    if attempts or handoff_error is not None:
         outcome["failover"] = attempts
         atomic_write_json(run_dir / "workers" / worker["id"] / "outcome.json", outcome)
-        state.update_worker(worker["id"], {"failover": attempts})
+        state.update_worker(worker["id"], {"failover": attempts, **(
+            {"handoffError": handoff_error} if handoff_error is not None else {})})
     return outcome
 
 
@@ -4446,8 +4511,10 @@ def run_worker(
     root: Optional[Path] = None
     metrics: Dict[str, Any] = {}
     try:
-        cwd = prepare_worktree(worker, run_id) if worker["isolate"] else Path(worker["cwd"])
-        outcome.update(cwd=str(cwd), worktree=str(cwd) if worker["isolate"] else None)
+        reuse = Path(worker["reuseWorktree"]) if worker.get("reuseWorktree") else None
+        cwd = reuse if reuse is not None and reuse.is_dir() else (
+            prepare_worktree(worker, run_id) if worker["isolate"] else Path(worker["cwd"]))
+        outcome.update(cwd=str(cwd), worktree=str(cwd) if worker["isolate"] or cwd == reuse else None)
         timeout = worker["timeoutSeconds"]
         remaining_wall = tracker.remaining_wall()
         if remaining_wall is not None:
