@@ -265,6 +265,16 @@ Cada etapa: branch própria a partir da anterior, PR no fork, CHANGELOG, versão
 10. **Nível `free`:** a etapa 3 já acrescenta `tiers.free.freellmapi` ao `playbooks.yaml` padrão
     (modelo vazio = escolha automática); a etapa 4 só o preenche no setup do usuário.
 
+## Decisão adicional do usuário (2026-12-02, durante a etapa 1)
+
+**Nível forte não executa; revisa.** Uma unidade de escrita só roda no nível `strong` quando é
+revisão (`role: reviewer`), correção depois de falhar no aceite (`role: fixer` ou uma retentativa
+da escada), ou quando o usuário pede explicitamente (`tier: strong` com `why` citando o pedido do
+usuário, ou `--allow-strong`). Nos outros casos, `validate`/`dry-run` rebaixam a unidade para
+`standard` e registram em `routingNote` "strong reserved for review and fixes; ran on standard".
+Workers continuam proibidos de abrir orquestrações (trava contra cascata de custo): quem delega é
+o mestre. Entra na etapa 4 (validação + SKILL.md), com teste.
+
 ## Deixado para quem construir
 
 - Nomes internos de funções auxiliares e a divisão fina entre `quota.py` e `routing.py`.
