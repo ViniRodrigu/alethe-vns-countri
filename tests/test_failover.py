@@ -131,7 +131,8 @@ class QuotaFailoverTest(Base):
         worker["provider"] = "agy"
         self.assertEqual(runner.failover_target(worker, usage, policy, [], True), "codex")
         self.assertEqual(usage["monthlyCaps"], {})
-        with mock.patch.object(runner, "probe_provider", side_effect=lambda p: {"provider": p, "installed": False}):
+        with mock.patch.object(runner.freellmapi, "detect", return_value={"installed": False, "hasKey": False}), \
+                mock.patch.object(runner, "probe_provider", side_effect=lambda p: {"provider": p, "installed": False}):
             code, out, err = self.call("doctor", "--no-refresh", "--policy", self.policy)
         self.assertEqual(code, 0, err)
         self.assertFalse(json.loads(out)["playbooks"]["valid"])
@@ -242,6 +243,7 @@ class QuotaFailoverTest(Base):
 
     def test_doctor_no_refresh_flag(self):
         with mock.patch.object(runner, "refresh_usage", return_value={"codex": "refreshed"}) as refresh, \
+                mock.patch.object(runner.freellmapi, "detect", return_value={"installed": False, "hasKey": False}), \
                 mock.patch.object(runner, "probe_provider", side_effect=lambda provider: {
                     "provider": provider, "installed": False,
                 }):

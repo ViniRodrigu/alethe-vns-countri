@@ -333,7 +333,8 @@ class RunnerTest(Fixtures):
         self.assertEqual(orchestrate.skill_version(), version)
         result = subprocess.run([sys.executable, str(SCRIPT), "--version"], capture_output=True, text=True)
         self.assertEqual(result.stdout.strip(), f"alethe-orchestrate {version}")
-        with mock.patch.object(orchestrate, "probe_provider", side_effect=lambda provider: {
+        with mock.patch.object(orchestrate.freellmapi, "detect", return_value={"installed": False, "hasKey": False}), \
+                mock.patch.object(orchestrate, "probe_provider", side_effect=lambda provider: {
             "provider": provider, "installed": False,
         }):
             code, out, _ = self.call("doctor", "--policy", self.policy)

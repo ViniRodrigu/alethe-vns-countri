@@ -402,7 +402,8 @@ class PassiveTest(unittest.TestCase):
         self.assertTrue(mode["on"])
         self.assertTrue(mode["passive"])
         self.assertEqual((mode["goal"], mode["source"], mode["reason"]), ("passive", "default", "default"))
-        with mock.patch.object(r, "probe_provider", side_effect=lambda provider: {
+        with mock.patch.object(r.freellmapi, "detect", return_value={"installed": False, "hasKey": False}), \
+                mock.patch.object(r, "probe_provider", side_effect=lambda provider: {
             "provider": provider, "installed": False, "launch": None
         }), mock.patch.object(r.Path, "cwd", return_value=self.project):
             self.assertEqual(r.doctor_payload(self.policy)["mode"]["source"], "default")

@@ -60,7 +60,7 @@
         },
         "why": { "type": "string", "minLength": 1, "maxLength": 300 },
         "provider": {
-          "enum": ["auto", "codex", "claude", "agy", "antigravity", "kimi", "custom"]
+          "enum": ["auto", "codex", "claude", "agy", "antigravity", "kimi", "custom", "freellmapi"]
         },
         "mode": { "enum": ["read-only", "write"] },
         "cwd": { "type": "string", "minLength": 1 },

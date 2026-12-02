@@ -258,7 +258,8 @@ class PlaybookSettingsTest(unittest.TestCase):
         self.policy.write_text(json.dumps({**runner.DEFAULT_POLICY, "modelTiers": {
             "cheap": {"claude": {"model": "legacy"}},
         }}), encoding="utf-8")
-        with mock.patch.object(runner, "probe_provider", side_effect=lambda p: {"provider": p, "installed": False}):
+        with mock.patch.object(runner.freellmapi, "detect", return_value={"installed": False, "hasKey": False}), \
+                mock.patch.object(runner, "probe_provider", side_effect=lambda p: {"provider": p, "installed": False}):
             with mock.patch.object(runner, "mode_scope", return_value=self.root.resolve()):
                 code, output, errors = self.call("doctor", "--policy", self.policy)
         self.assertEqual(code, 0, errors)

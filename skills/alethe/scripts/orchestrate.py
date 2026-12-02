@@ -23,12 +23,13 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import handoff
 import quota
 import routing
+import freellmapi
 
 
 PLAN_VERSION = 1
@@ -94,6 +95,14 @@ BATCH_SUFFIXES = (".cmd", ".bat")
 BATCH_UNSAFE = re.compile(r'["&|<>^%!\r\n]')
 PROVIDER_ALIASES = {"antigravity": "agy"}
 BUILTIN_PROVIDERS = ("codex", "claude", "agy", "kimi")
+FREELLM_ROLES = {"chore", "scout", "executor"}
+FREELLM_MAX_PATHS = 3
+FREELLM_MAX_BRIEF_TOKENS = 6000
+FREELLM_KEY_HINT = "[Environment]::SetEnvironmentVariable('FREELLMAPI_API_KEY','<paste>','User')"
+FREELLM_DIFF_INSTRUCTION = (
+    "Return only a unified diff that applies with `git apply` from the repository root, "
+    "inside one ```diff block, changing only the listed paths. No explanations outside the block."
+)
 PROVIDER_CAPABILITIES: Dict[str, Dict[str, bool]] = {
     "codex": {
         "structuredOutput": True,
@@ -2259,7 +2268,7 @@ def optional_note(value: Any, label: str, limit: int) -> Optional[str]:
 def normalized_provider(value: Any) -> str:
     provider = require_string(value, "worker.provider").lower()
     provider = PROVIDER_ALIASES.get(provider, provider)
-    if provider != "auto" and provider not in PROVIDER_CAPABILITIES:
+    if provider not in ("auto", "freellmapi") and provider not in PROVIDER_CAPABILITIES:
         raise PlanError(f"unsupported provider {provider}; use provider custom for another CLI")
     return provider
 
@@ -2456,6 +2465,74 @@ def load_task(worker: Dict[str, Any], plan_dir: Path, orchestration: Optional[Pa
     return f"{task.rstrip()}\n\n{WORKER_CONTRACT}\n"
 
 
+def freellm_guard_errors(item: Mapping[str, Any], task_text: str) -> List[str]:
+    errors = []
+    paths = item.get("allowedPaths")
+    if not isinstance(paths, list) or not paths or len(paths) > FREELLM_MAX_PATHS:
+        errors.append(f"FreeLLMAPI requires allowedPaths with 1 to {FREELLM_MAX_PATHS} entries")
+    tokens = math.ceil(len(task_text) / 4)
+    if tokens > FREELLM_MAX_BRIEF_TOKENS:
+        errors.append(f"FreeLLMAPI brief is {tokens} estimated tokens; limit is {FREELLM_MAX_BRIEF_TOKENS}")
+    if not item.get("acceptance"):
+        errors.append("FreeLLMAPI requires acceptance")
+    if item.get("mode") != "write":
+        errors.append("FreeLLMAPI requires mode: write")
+    if item.get("isolate") is not True:
+        errors.append("FreeLLMAPI requires isolate: true")
+    if "role" in item and (not isinstance(item["role"], str) or item["role"] not in FREELLM_ROLES):
+        errors.append("FreeLLMAPI role must be chore, scout or executor")
+    return errors
+
+
+def expand_freellmapi(item: Dict[str, Any], task_text: str, env: Mapping[str, str]) -> Dict[str, Any]:
+    errors = freellm_guard_errors(item, task_text)
+    if errors:
+        raise PlanError("; ".join(errors))
+    # Refuse before detect() probes the app when no key has been authorized.
+    if not env.get("FREELLMAPI_API_KEY", "").strip():
+        raise PlanError("FreeLLMAPI requires a key; " + FREELLM_KEY_HINT)
+    detected = freellmapi.detect(env)
+    if not detected["hasKey"]:
+        raise PlanError("FreeLLMAPI requires a key; " + FREELLM_KEY_HINT)
+    if not detected["installed"] or not detected["running"] or not detected["baseUrl"]:
+        raise PlanError("FreeLLMAPI is unavailable; open the FreeLLMAPI app")
+    db = Path(detected["dbPath"]) if detected.get("dbPath") else None
+    models = freellmapi.catalog(db) if db else []
+    if not models:
+        models = freellmapi.http_catalog(detected["baseUrl"], env["FREELLMAPI_API_KEY"].strip(), 3)
+    used = freellmapi.tokens_today(db, dt.date.today().isoformat()) if db else {}
+    task = task_text + "\n\n" + FREELLM_DIFF_INSTRUCTION
+    tokens = math.ceil(len(task) / 4)
+    model = freellmapi.choose_model(tokens, freellmapi.DEFAULT_MAX_OUTPUT, models, used)
+    if model is None:
+        contexts = []
+        for entry in models:
+            try:
+                contexts.append(int(entry.get("context", 0)))
+            except (TypeError, ValueError, OverflowError):
+                pass
+        raise PlanError(f"No FreeLLMAPI model fits this brief ({tokens} estimated input tokens; "
+                        f"largest available context {max(contexts, default=0)}); shorten the brief or use a paid provider")
+    trust = copy.deepcopy(item.get("trust") or {})
+    trust["workerEnv"] = list(dict.fromkeys([*trust.get("workerEnv", []), "FREELLMAPI_API_KEY"]))
+    original = copy.deepcopy(item)
+    original.pop("taskFile", None)
+    original["task"] = task_text
+    return {**item, "provider": "custom", "command": sys.executable,
+            "args": [str(Path(__file__).resolve().with_name("freellmapi.py")), "--approved-context",
+                     "--input-tokens", str(tokens), "--context-tokens", str(model["context"]),
+                     "--max-output-tokens", str(freellmapi.DEFAULT_MAX_OUTPUT)],
+            "promptTransport": "stdin", "outputFormat": "json", "freellmModel": model["model"],
+            "freellmBaseUrl": detected["baseUrl"], "freeProposal": True, "trust": trust,
+            "freellmOriginal": original, "task": task}
+
+
+def extract_patch(text: str) -> Optional[str]:
+    normalized = text.replace("\r\n", "\n")
+    match = re.search(r"^```diff[^\S\n]*\n(.*?)^```[^\S\n]*(?:\n|$)", normalized, re.MULTILINE | re.DOTALL)
+    return match.group(1).rstrip("\n") + "\n" if match else None
+
+
 def validate_plan(
     raw: Any,
     plan_path: Path,
@@ -2571,7 +2648,7 @@ def validate_plan(
         mode = item.get("mode", "read-only")
         if mode not in ("read-only", "write"):
             raise PlanError(f"worker {worker_id} mode must be read-only or write")
-        if mode == "read-only" and requested_provider != "auto" and not PROVIDER_CAPABILITIES[requested_provider]["readOnly"]:
+        if mode == "read-only" and requested_provider not in ("auto", "freellmapi") and not PROVIDER_CAPABILITIES[requested_provider]["readOnly"]:
             raise PlanError(f"worker {worker_id}: {requested_provider} cannot enforce read-only; choose codex, claude or agy, "
                             "or use mode: write with isolate: true in a disposable worktree")
         cwd = Path(require_string(item.get("cwd"), f"worker {worker_id}.cwd")).expanduser()
@@ -2671,7 +2748,17 @@ def validate_plan(
             "task": task,
             "trust": copy.deepcopy(policy["trust"]),
         }
-        if requested_provider == "custom":
+        if requested_provider == "freellmapi":
+            expanded = expand_freellmapi({**item, "trust": normalized["trust"]}, task, os.environ)
+            original = copy.deepcopy(normalized)
+            for key in ("provider", "command", "args", "promptTransport", "outputFormat", "freellmModel",
+                        "freellmBaseUrl", "freeProposal", "trust", "task"):
+                normalized[key] = expanded[key]
+            normalized["freellmOriginal"] = original
+            task = normalized["task"]
+            requested_provider = "custom"
+            normalized.update(validate_custom(expanded, worker_id, normalized["trust"]))
+        elif requested_provider == "custom":
             normalized.update(validate_custom(item, worker_id, policy["trust"]))
         chosen_provider = choose_provider(requested_provider, normalized, policy, usage, lead)
         if claude_skills and chosen_provider != "claude":
@@ -4305,6 +4392,40 @@ def run_worker_with_failover(
                              help_cache, help_lock, registry, tracker, checkouts)
         if (run_dir / STOP_FILE).exists():
             break
+        if worker.get("freeProposal") and outcome.get("failureKind") in {
+                "invalid_output", "acceptance_failed", "rate_limited", "error", "timed_out"}:
+            try:
+                policy_path = Path(state.value["policyPath"])
+                policy = load_policy(policy_path)
+                usage = usage_payload(policy_path, refresh=False)
+                available = available_builtin_providers()
+                candidates = [p for p in BUILTIN_PROVIDERS if p in available
+                              and p not in policy["conserveProviders"]
+                              and p not in usage.get("monthlyBlocked", [])]
+                lead = routing.lead_family(os.environ, policy, available)
+                target, _, _ = routing.pick_provider(candidates, usage, [lead] if lead else [], policy["providerOrder"])
+                settings = playbook_settings(policy_path) if target else None
+            except (OSError, PlanError):
+                target = None
+            if not target:
+                break
+            attempt += 1
+            keep = run_dir / "workers" / f"{worker['id']}.attempt-{attempt}-freellmapi"
+            try:
+                os.replace(run_dir / "workers" / worker["id"], keep)
+            except OSError:
+                break
+            reason = "free attempt failed: " + outcome["failureKind"]
+            attempts = [*attempts, {"from": "freellmapi", "to": target, "reason": reason, "at": now_iso()}]
+            feedback = (outcome.get("acceptance") or {}).get("tail") or outcome.get("error") or reason
+            original = copy.deepcopy(worker["freellmOriginal"])
+            original_task = original["task"]
+            worker = resolve_model_tier({**original, "provider": target, "tier": "cheap",
+                                         "model": None, "effort": None, "pinnedModel": False,
+                                         "task": original_task + "\n\nPrevious free attempt failed: " + feedback,
+                                         "originalTask": original_task, "failover": attempts}, policy, settings)
+            worker.pop("reuseWorktree", None)
+            continue
         if (worker.get("continued") and worker["isolate"]
                 and outcome.get("failureKind") == "acceptance_failed" and not restarted):
             attempt += 1
@@ -4554,8 +4675,11 @@ def run_worker(
                     checkouts.leave(root, worker_id)
                 tracker.finish(worker_id, {})
                 return settle(status="skipped", error="stopped on request", failureKind="stopped")
-            process = start_process(args, cwd, stdin_mode, stdout_file, stderr_file,
-                                    worker_environment(worker["provider"], worker.get("trust")))
+            environment = worker_environment(worker["provider"], worker.get("trust"))
+            if worker.get("freeProposal"):
+                environment.update(FREELLMAPI_MODEL=worker["freellmModel"],
+                                   FREELLMAPI_BASE_URL=worker["freellmBaseUrl"])
+            process = start_process(args, cwd, stdin_mode, stdout_file, stderr_file, environment)
             registry.add(process)
             outcome["pid"] = process.pid
             outcome["processStartTime"] = process_start_time(process.pid)
@@ -4587,6 +4711,18 @@ def run_worker(
                 and kind == "permission_denied" and ended is None and checkout_changed(cwd)):
             # agy refused a shell command but still edited files: the runner's own checks decide.
             status, kind, error = "succeeded", None, None
+        if worker.get("freeProposal") and status == "succeeded":
+            patch = extract_patch(result_text)
+            if patch is None:
+                status, kind, error = "failed", "invalid_output", "FreeLLMAPI returned no diff block"
+            else:
+                proposal = worker_dir / "proposal.patch"
+                proposal.write_bytes(patch.encode("utf-8"))
+                try:
+                    run_git(cwd, ["apply", "--check", str(proposal)])
+                    run_git(cwd, ["apply", str(proposal)])
+                except (OSError, PlanError) as patch_error:
+                    status, kind, error = "failed", "invalid_output", str(patch_error)
         if guard and guard_root is not None and guard_before is not None:
             guard_after = checkout_snapshot(guard_root, ignore=[run_dir])
             if guard_after is None:
@@ -7237,6 +7373,9 @@ def doctor_payload(policy_path: Path) -> Dict[str, Any]:
         entry["loggedIn"] = provider_logged_in(entry["provider"], entry["launch"]) if entry["installed"] else None
     installed = [entry["provider"] for entry in providers if entry["installed"]]
     hints: List[str] = []
+    free_status = freellmapi.detect(os.environ)
+    if free_status["installed"] and not free_status["hasKey"]:
+        hints.append("FreeLLMAPI requires a key; " + FREELLM_KEY_HINT)
     for entry in providers:
         if entry["loggedIn"] is False:
             hints.append(f"{entry['provider']} is installed but not logged in")
@@ -7270,6 +7409,7 @@ def doctor_payload(policy_path: Path) -> Dict[str, Any]:
             "budget": policy["budget"] if policy else None,
         },
         "providers": providers,
+        "freellmapi": free_status,
         "playbooks": playbooks,
         "installedProviders": installed,
         "projectCommands": project_commands(Path.cwd()),
