@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import shutil
 import tempfile
@@ -24,6 +25,26 @@ def reading(used5=None, week=None, stale=False, missing=False, reset5=False, age
 
 
 class QuotaTest(unittest.TestCase):
+    def test_monthly_spend_sums_current_month_only(self):
+        lines = [json.dumps({"provider": "codex", "at": at, "usd": usd})
+                 for at, usd in [("2026-12-01T00:00:00Z", 1.5),
+                                 ("2026-12-02T00:00:00Z", 2.0),
+                                 ("2026-11-30T00:00:00Z", 9)]]
+        self.assertEqual(quota.monthly_spend([*lines, "lixo"], "2026-12"), {"codex": 3.5})
+
+    def test_monthly_blocked_only_api_billing(self):
+        self.assertEqual(quota.monthly_blocked(
+            {"codex": 10, "claude": 50}, {"codex": 10, "claude": 20},
+            {"codex": "api", "claude": "subscription"}), ["codex"])
+
+    def test_monthly_spend_ignores_malformed_records(self):
+        lines = ['null', '[]', '{}', '{"provider": [], "at": "2026-12", "usd": 1}',
+                 '{"provider": "codex", "at": 123, "usd": 1}',
+                 '{"provider": "codex", "at": "2026-12", "usd": true}',
+                 '{"provider": "codex", "at": "2026-12", "usd": NaN}',
+                 '{"provider": "codex", "at": "2026-12", "usd": -1}']
+        self.assertEqual(quota.monthly_spend(lines, "2026-12"), {})
+
     def setUp(self):
         tmp = tempfile.mkdtemp()
         self.tmp = tmp

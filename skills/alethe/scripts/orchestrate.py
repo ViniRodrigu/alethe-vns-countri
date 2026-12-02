@@ -796,12 +796,17 @@ def playbook_structure_errors(data: Any) -> List[str]:
             mapping(data[field], data, field, field)
     if "quota" in data:
         quota(data["quota"], data, "quota", "quota")
-    if "budget" in data and mapping(data["budget"], data, "budget", "budget", ("warnAt", "whenLow")):
+    if "budget" in data and mapping(data["budget"], data, "budget", "budget", ("warnAt", "whenLow", "monthlyUsd")):
         budget = data["budget"]
         if "warnAt" in budget and (type(budget["warnAt"]) is not int or not 1 <= budget["warnAt"] <= 100):
             problem(budget, "warnAt", "budget.warnAt", "must be an integer between 1 and 100")
         if "whenLow" in budget and budget["whenLow"] not in ("finish-and-report", "downgrade-tier", "stop"):
             problem(budget, "whenLow", "budget.whenLow", "must be finish-and-report, downgrade-tier or stop")
+        if "monthlyUsd" in budget and mapping(budget["monthlyUsd"], budget, "monthlyUsd", "budget.monthlyUsd"):
+            for provider, cap in budget["monthlyUsd"].items():
+                if type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0:
+                    problem(budget["monthlyUsd"], provider, f"budget.monthlyUsd.{provider}",
+                            "must be a number greater than zero")
     def roles(value: Any, parent: Any, key: str, label: str) -> None:
         if not mapping(value, parent, key, label):
             return
@@ -1342,8 +1347,10 @@ def usage_payload(
             "low": any(window["low"] for window in main), "blocked": any(window["blocked"] for window in main),
             "stale": age is None or age > USAGE_STALE_MINUTES, "source": reading.get("source"),
             "missing": not windows, "reset": any(window["reset"] for window in windows.values())}
+    caps, monthly = monthly_cap_state(policy_path, current)
     return {"version": 1, "criticalThreshold": threshold, "stopAt": stop,
-            "cachePath": str(policy_path.with_name(USAGE_FILE)), "providers": providers}
+            "cachePath": str(policy_path.with_name(USAGE_FILE)), "providers": providers,
+            "monthlyCaps": caps, "monthlyBlocked": monthly}
 
 
 def refresh_usage(policy_path: Path, max_age_min: float = 15) -> Dict[str, str]:
@@ -1692,6 +1699,24 @@ def load_prices(policy_path: Path) -> Dict[str, Any]:
         if not isinstance(entry.get("source"), str) or not entry["source"].startswith("https://"):
             raise PlanError(f"price {key}.source must be an HTTPS URL")
     return {**raw, "models": models, "billing": billing, "overridePath": str(override)}
+
+
+def monthly_cap_state(policy_path: Path, now: dt.datetime) -> Tuple[Dict[str, float], List[str]]:
+    """Optional caps must never prevent diagnostics or quota routing from loading."""
+    try:
+        caps = playbook_settings(policy_path).get("budget", {}).get("monthlyUsd", {})
+        if not caps:
+            return {}, []
+        billing = load_prices(policy_path).get("billing", {})
+        ledger = policy_path.with_name("alethe-spend.jsonl")
+        if ledger.exists():
+            with ledger.open(encoding="utf-8") as lines:
+                spend = quota.monthly_spend(lines, now.strftime("%Y-%m"))
+        else:
+            spend = {}
+        return caps, quota.monthly_blocked(spend, caps, billing)
+    except (OSError, PlanError, ValueError):
+        return {}, []
 
 
 def playbook_model_inventory(policy_path: Path) -> Dict[str, Dict[str, Optional[float]]]:
@@ -2120,12 +2145,14 @@ def choose_provider(
         return requested
     available = available_builtin_providers()
     conserved = set(policy["conserveProviders"])
+    monthly = set((usage or {}).get("monthlyBlocked", []))
     read_only = worker.get("mode") == "read-only"
     candidates = [
         provider
         for provider in policy["providerOrder"]
         if provider in available
         and provider not in conserved
+        and provider not in monthly
         and (not read_only or PROVIDER_CAPABILITIES[provider]["readOnly"])
     ]
     if worker.get("resume") and requested == "auto":
@@ -4378,6 +4405,18 @@ def run_worker(
         except (OSError, PlanError) as error:
             outcome["quotaError"] = str(error)
         atomic_write_json(outcome_path, outcome)
+        cost = outcome.get("metrics", {}).get("totalCostUsd")
+        if cost is not None:
+            try:
+                entry = {"provider": worker["provider"], "at": outcome["finishedAt"], "usd": float(cost)}
+                with USAGE_LOCK:
+                    with Path(state.value["policyPath"]).with_name("alethe-spend.jsonl").open(
+                        "a", encoding="utf-8"
+                    ) as ledger:
+                        ledger.write(json.dumps(entry) + "\n")
+            except OSError as error:
+                outcome["spendError"] = str(error)
+                atomic_write_json(outcome_path, outcome)
         state.update_worker(worker_id, outcome)
         return outcome
 
@@ -5900,10 +5939,12 @@ def failover_target(
         return None
     available = available_builtin_providers()
     conserved = set(policy["conserveProviders"])
+    monthly = set(usage.get("monthlyBlocked", []))
     order = [*(worker.get("roleProviders") or []), *policy["providerOrder"]]
     candidates = []
     for provider in dict.fromkeys(order):
         if (provider in tried or provider == worker["provider"] or provider not in available or provider in conserved
+                or provider in monthly
                 or (worker["mode"] == "read-only" and not PROVIDER_CAPABILITIES[provider]["readOnly"])
                 or any(tool in (limits or {}).get(provider, {}) for tool in worker.get("requires") or [])):
             continue
@@ -5943,10 +5984,14 @@ def apply_quota_failover(
     result = []
     for worker in workers:
         low, blocked = quota_state(worker, usage) if worker["provider"] in QUOTA_PROVIDERS else (False, False)
+        monthly = worker["provider"] in usage.get("monthlyBlocked", [])
+        blocked = blocked or monthly
         target = failover_target(worker, usage, policy, [], blocked, limits) if low or blocked else None
         if target:
             line = usage["stopAt"] if blocked else usage["criticalThreshold"]
-            worker = moved_worker(worker, target, f"{worker['provider']} quota at or past {line:g}%", policy, settings)
+            reason = (f"{worker['provider']} reached its monthly cap of ${usage['monthlyCaps'][worker['provider']]:g}"
+                      if monthly else f"{worker['provider']} quota at or past {line:g}%")
+            worker = moved_worker(worker, target, reason, policy, settings)
         result.append(worker)
     return result
 

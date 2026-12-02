@@ -1,9 +1,11 @@
 """Quota headroom and lock-protected refresh of stale provider readings."""
 
 import os
+import json
+import math
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
 MAIN_WINDOWS: Tuple[str, ...] = ("5h", "week", "month")
@@ -66,3 +68,29 @@ def refresh_stale(readings: dict, installed: Sequence[str],
                 lock.unlink(missing_ok=True)
             break
     return results
+
+
+def monthly_spend(lines: Iterable[str], month: str) -> Dict[str, float]:
+    """Sum valid ledger entries for the requested YYYY-MM, ignoring damaged lines."""
+    spend: Dict[str, float] = {}
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        provider, at, usd = entry.get("provider"), entry.get("at"), entry.get("usd")
+        if (not isinstance(provider, str) or not provider or not isinstance(at, str)
+                or not at.startswith(month) or type(usd) not in (int, float)
+                or not math.isfinite(usd) or usd < 0):
+            continue
+        spend[provider] = spend.get(provider, 0.0) + usd
+    return spend
+
+
+def monthly_blocked(spend: Mapping[str, float], caps: Mapping[str, float],
+                    billing: Mapping[str, str]) -> List[str]:
+    """Only API billing can exhaust a monthly USD cap; missing billing is subscription."""
+    return sorted(provider for provider, cap in caps.items()
+                  if billing.get(provider, "subscription") == "api" and spend.get(provider, 0) >= cap)

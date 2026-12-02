@@ -41,6 +41,7 @@ the next plan. The page is one offline file and reads the YAML itself, so it nee
 | `quota.spareMinLeft` | Percent of that cycle that must be left for it to count as spare |
 | `quota.planEnds` | Dates a plan ends without renewing, by provider, for example `{ codex: "2026-10-20" }` |
 | `budget.warnAt` | Percent of the plan budget that counts as low |
+| `budget.monthlyUsd` | Optional provider-to-USD caps (numbers greater than zero); only API billing is blocked when monthly recorded spend reaches the cap |
 | `budget.whenLow` | `finish-and-report`, `downgrade-tier` or `stop` |
 | `passive` | Optional passive-mode checks and routing preferences; defaults below |
 | `roles` | Optional; which providers take each role, in order, for example `{ reviewer: [codex, claude] }` |

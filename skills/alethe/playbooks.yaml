@@ -64,6 +64,7 @@ passive:
   askAboveWorkers: 2
 
 budget:
+  # monthlyUsd: {codex: 20}  # Monthly USD cap; applies only to API billing.
   warnAt: 80
   whenLow: finish-and-report
 

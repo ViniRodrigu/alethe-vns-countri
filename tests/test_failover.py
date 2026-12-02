@@ -77,6 +77,107 @@ class Base(unittest.TestCase):
 
 
 class QuotaFailoverTest(Base):
+    def monthly_cap(self, value=10, billing="api"):
+        text = runner.read_playbooks(runner.bundled_playbooks_path())
+        (self.root / "alethe-playbooks.yaml").write_text(
+            text.replace("budget:\n", f"budget:\n  monthlyUsd: {{codex: {value}}}\n", 1), encoding="utf-8")
+        self.policy.with_name("alethe-prices.json").write_text(
+            json.dumps({"billing": {"codex": billing}}), encoding="utf-8")
+        self.policy.with_name("alethe-spend.jsonl").write_text(json.dumps({
+            "provider": "codex", "at": self.now.isoformat(), "usd": 10}) + "\n", encoding="utf-8")
+
+    def test_playbook_rejects_bad_monthly_cap(self):
+        for value in ("0", "-1", "true", "nope", "null", ".inf", ".nan"):
+            with self.subTest(value=value):
+                self.monthly_cap(value)
+                with self.assertRaises(runner.PlanError):
+                    runner.playbook_settings(self.policy)
+
+    def test_auto_skips_provider_over_monthly_cap(self):
+        self.monthly_cap()
+        policy, usage, worker = self.routing_fixture(codex=1, claude=30)
+        self.assertEqual(runner.choose_provider("auto", worker, policy, usage, "codex"), "claude")
+        worker["provider"] = "agy"
+        self.assertEqual(runner.failover_target(worker, usage, policy, [], True), "claude")
+
+    def test_explicit_provider_at_monthly_cap_moves_with_reason(self):
+        self.monthly_cap()
+        policy, usage, _ = self.routing_fixture(codex=1, claude=30)
+        path = self.plan("monthly-explicit")
+        plan = runner.validate_plan(runner.read_json(path), path, policy, policy_path=self.policy)
+        workers = runner.apply_quota_failover(plan["workers"], policy, self.policy, usage)
+        self.assertEqual(workers[0]["provider"], "claude")
+        self.assertIn("codex reached its monthly cap of $10", workers[0]["routingNote"])
+
+    def test_subscription_and_unsaved_billing_ignore_monthly_caps(self):
+        for billing in ("subscription", None):
+            with self.subTest(billing=billing):
+                self.monthly_cap(billing=billing or "subscription")
+                if billing is None:
+                    self.policy.with_name("alethe-prices.json").unlink()
+                policy, usage, worker = self.routing_fixture(codex=1, claude=30)
+                self.assertEqual(runner.choose_provider("auto", worker, policy, usage, "codex"), "codex")
+
+    def test_invalid_playbooks_monthly_caps_ignored(self):
+        self.monthly_cap()
+        path = self.root / "alethe-playbooks.yaml"
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            "profile: base", "profile: missing"), encoding="utf-8")
+        with self.assertRaises(runner.PlanError):
+            runner.playbook_settings(self.policy)
+        policy, usage, worker = self.routing_fixture(codex=1, claude=30)
+        policy["leadProvider"] = "codex"
+        self.assertEqual(runner.choose_provider("auto", worker, policy, usage, "codex"), "codex")
+        worker["provider"] = "agy"
+        self.assertEqual(runner.failover_target(worker, usage, policy, [], True), "codex")
+        self.assertEqual(usage["monthlyCaps"], {})
+        with mock.patch.object(runner, "probe_provider", side_effect=lambda p: {"provider": p, "installed": False}):
+            code, out, err = self.call("doctor", "--no-refresh", "--policy", self.policy)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(json.loads(out)["playbooks"]["valid"])
+
+    def test_unreadable_prices_monthly_caps_ignored(self):
+        self.monthly_cap()
+        with mock.patch.object(runner, "load_prices", side_effect=OSError("unreadable")):
+            policy, usage, worker = self.routing_fixture(codex=1, claude=30)
+        self.assertEqual(runner.choose_provider("auto", worker, policy, usage, "codex"), "codex")
+
+    def test_worker_cost_appends_ledger_line(self):
+        self.set_policy()
+        fake = self.root / "cost.py"
+        fake.write_text(FAKE.replace('if provider == "codex":', 'if False:').replace(
+            '"session_id": "s",', '"session_id": "s", "total_cost_usd": 0.25,'), encoding="utf-8")
+
+        def invocation(worker, cwd, worker_dir, *args):
+            result = worker_dir / "result.md"
+            return [sys.executable, str(fake), worker["provider"], str(result)], True, "jsonl", result
+
+        with mock.patch.object(runner, "build_invocation", side_effect=invocation):
+            code, _, err = self.call("run", self.plan("cost"), "--run-dir", self.root / "cost",
+                                     "--policy", self.policy)
+        self.assertEqual(code, 0, err)
+        lines = self.policy.with_name("alethe-spend.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        entry = json.loads(lines[0])
+        self.assertEqual(entry["provider"], "codex")
+        self.assertEqual(entry["usd"], 0.25)
+        self.assertIsNotNone(runner.timestamp(entry["at"]))
+
+    def test_worker_without_cost_does_not_create_ledger(self):
+        self.set_policy()
+        fake = self.root / "no-cost.py"
+        fake.write_text(FAKE.replace('if provider == "codex":', 'if False:'), encoding="utf-8")
+
+        def invocation(worker, cwd, worker_dir, *args):
+            result = worker_dir / "result.md"
+            return [sys.executable, str(fake), worker["provider"], str(result)], True, "jsonl", result
+
+        with mock.patch.object(runner, "build_invocation", side_effect=invocation):
+            code, _, err = self.call("run", self.plan("no-cost"), "--run-dir", self.root / "no-cost",
+                                     "--policy", self.policy)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.policy.with_name("alethe-spend.jsonl").exists())
+
     def routing_fixture(self, **readings):
         self.set_policy()
         for provider, used in readings.items():
