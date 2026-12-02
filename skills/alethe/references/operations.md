@@ -16,14 +16,17 @@ python scripts/orchestrate.py playbook --pick
 python scripts/orchestrate.py playbook scout-then-build
 python scripts/orchestrate.py usage
 python scripts/orchestrate.py spend [--transcript PATH] [--session ID] [--json]
+python scripts/orchestrate.py roles [--write] [--plan-ends provider=YYYY-MM-DD]
 python scripts/orchestrate.py models
 python scripts/orchestrate.py scaffold research --workers 3 --cwd .
 python scripts/orchestrate.py validate <plan.json>
 python scripts/orchestrate.py dry-run <plan.json>
 python scripts/orchestrate.py dry-run <plan.json> --write <preview.json>
+python scripts/orchestrate.py plan-view <plan.json> [--master TEXT]
 python scripts/orchestrate.py new "Rename the login helper" --playbook scout-then-build --why "..."
 python scripts/orchestrate.py run <plan.json> --in current --detach
 python scripts/orchestrate.py wait --timeout 60
+python scripts/orchestrate.py wait --run-dir <folder> --timeout 60
 python scripts/orchestrate.py budget --max-calls 8 --max-reported-cost-usd 2
 python scripts/orchestrate.py note "review: the diff was three lines" --kind skip
 python scripts/orchestrate.py status
@@ -142,7 +145,7 @@ reset errors are recorded as `handoffError` and fall back to the existing failov
 
 ## The current orchestration
 
-`new "<title>"` creates an orchestration folder under `orchestrations/` next to the saved policy
+`new "<title>"` (or `new --title "<title>"`) creates an orchestration folder under `orchestrations/` next to the saved policy
 (`ALETHE_ORCHESTRATE_HOME` overrides it), saves the title, playbook, why and lead in
 `orchestration.json`, and makes it current. `--lead provider:model` names the CLI and model that
 plan and write the prompts; without it the runner records Claude Code when it runs inside one, with
@@ -151,7 +154,8 @@ no model, since Claude Code does not expose it. `report` and `status` show the l
 
 Start every wave with `run <plan> --in current --detach`; it returns at once. Then call
 `wait [--timeout N]` until `done` is true. Each wait blocks until the wave ends or its timeout
-(at most 540 seconds), and returns status plus `done`. Choose a timeout within the shell tool's
+(at most 540 seconds per call; a longer total loops in 540-second waits), and returns status plus
+`done`. `wait --run-dir <folder>` is the same as the folder argument. Choose a timeout within the shell tool's
 limit. In Claude Code the shell tool's background mode is an alternative. Never run a wave in
 the foreground of a shell tool with a short timeout. Interrupted runners are detected; inspect
 `status` before attempting recovery.
@@ -390,7 +394,9 @@ Any violation sets `failureKind: scope_violation`, lists up to 50 `{path, reason
 environment, for up to `timeoutSeconds` (600 by default). Its output goes to `acceptance.log`, and
 `acceptance` in `outcome.json` records `command`, `exitCode`, `timedOut`, `durationSeconds`,
 `passed`, `logPath` and the last 4000 characters in `tail`. A failure sets
-`failureKind: acceptance_failed`, even when the worker said `STATUS: DONE`.
+`failureKind: acceptance_failed`, even when the worker said `STATUS: DONE`. A worker's sandbox may
+lack the interpreter (Codex reported "Python 3 unavailable"); then the worker cannot run its own
+tests, so the `acceptance` command is the only verification and must be set.
 
 ```json
 {

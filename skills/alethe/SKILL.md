@@ -3,7 +3,7 @@ name: alethe
 description: Orchestrate bounded Codex, Claude Code, Agy, Kimi, or custom CLI workers to finish work with the least lead context and provider usage, following playbooks such as plan big, execute small. Use when the user asks to orchestrate, delegate, compare agents, conserve agent tokens or quota, recover a worker, report what an orchestration did and cost, or work without MCP or Python, when the user types /alethe or a short command such as "alethe report" or "alethe stop", and when they want it on from now on, at any point of a task and alongside other skills. Also use it proactively, without being asked, when a request is large enough to split into bounded independent units, such as a multi-file refactor, a migration, an audit or research across many files. Default passive mode watches session spend and quota and delegates cheaper bounded units; spend reports the lead session. Keep small work with the lead.
 argument-hint: "[task or standing instruction] | on | off | passive | spend | save | max | freestyle | careful | report | status | usage | models | editor | list | stop | clean | skip <phase> | switch <playbook> | freeform | budget <limit> | mark <worker> <used|partial|discarded> | setup | help"
 metadata:
-  version: "31"
+  version: "32"
 ---
 
 # Orchestrate CLI workers
@@ -278,7 +278,9 @@ does. Stop a wave that is no longer useful with `stop`; workers that already ran
 
 ## Orchestrate
 
-1. Delegate when the overhead pays; runner strategies `economy` and `rescue` allow one worker.
+1. Delegate when the overhead pays; runner strategies `economy` and `rescue` allow one worker. The
+   strong tier reviews and fixes; execution runs on standard or cheap (`--allow-strong` only when the
+   user asks).
 2. Read [references/routing.md](references/routing.md) for the runner strategies each wave can use:
    `auto`, `economy`, `balanced`, `quality`, `research`, `parallel`, or `rescue`. An explicit
    runner strategy in the current request wins over saved preferences. Treat the word after an
@@ -300,7 +302,8 @@ does. Stop a wave that is no longer useful with `stop`; workers that already ran
    Write each task as [references/briefs.md](references/briefs.md) describes. Codex and Claude
    workers start without MCP servers; set `mcp: true` only for a brief that needs one. Validate
    the plan against [schemas/plan.schema.json](schemas/plan.schema.json) or with
-   `scripts/orchestrate.py validate`.
+   `scripts/orchestrate.py validate`. When superpowers is present, plan with `brainstorming` and
+   then `writing-plans`, and turn each plan task into one unit (tier, acceptance, `allowedPaths`).
 6. Run `models`. For a needed missing or stale price (>60 days), look it up only on the vendor's
    official pricing page, tell the user, and save the entry with `source` and `asOf` in
    `alethe-prices.json` next to the policy; never guess. See [references/operations.md](references/operations.md).
@@ -315,7 +318,8 @@ does. Stop a wave that is no longer useful with `stop`; workers that already ran
    that permission; passive API billing or unknown/stale quota still needs approval.
    When the user wants to see the architecture, save the preview with `dry-run --write`, then
    render it with `scripts/diagram.py` as described in [references/diagram.md](references/diagram.md).
-   Show the SVG before running workers and use only confirmed proxy routes.
+   Show the SVG before running workers and use only confirmed proxy routes. Show `plan-view <plan>`
+   (the preview as a Markdown table, with quota) before the first dispatch and again when the plan changes.
 7. Start the orchestration once with `scripts/orchestrate.py new "<title>" --playbook <name>
    --why "<one line>" --lead <your CLI>:<your model>`, such as `--lead claude:opus`; it creates the
    folder, makes it current and names you as the lead in the report. Start every wave with

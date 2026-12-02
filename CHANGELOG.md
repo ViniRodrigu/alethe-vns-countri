@@ -3,6 +3,17 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 32.0.0
+
+- Stage 1: automatic quota refresh before waves, routing by lead family and headroom, and API
+  budgets per provider.
+- Stage 2: a write unit that hits a usage limit fails over with a handoff package.
+- Stage 3: FreeLLMAPI as a free proposal provider for mechanical units, with one paid escalation.
+- Stage 4: the strong tier only reviews and fixes; `plan-view` shows a plan as Markdown; `doctor`
+  lists API keys by name and scopes to `--cwd`; `roles --write --plan-ends` saves roles and renewal
+  days; CLI frictions are smoothed (git retry, UTF-8 workers, `wait --run-dir` and longer waits,
+  `new --title`).
+
 ## 32 stage 3
 
 - Mechanical units can explicitly use the local FreeLLMAPI app as a free proposal provider, with
