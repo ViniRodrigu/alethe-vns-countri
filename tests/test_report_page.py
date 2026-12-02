@@ -28,6 +28,7 @@ class ReportPageTest(unittest.TestCase):
         os.chdir(self.root)
         self.addCleanup(os.chdir, previous)
         patcher = mock.patch.dict(os.environ, {
+            "ALETHE_NO_REFRESH": "1",
             "CODEX_HOME": str(self.root / "codex"),
             "ALETHE_ORCHESTRATE_POLICY": str(self.root / "policy.json"),
             "ALETHE_ORCHESTRATE_HOME": str(self.root / "orchestrations"),

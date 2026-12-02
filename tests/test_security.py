@@ -31,6 +31,7 @@ class SecurityTest(unittest.TestCase):
         self.home = self.root / "orchestrations"
         self.policy = self.root / "policy.json"
         environment = mock.patch.dict(os.environ, {
+            "ALETHE_NO_REFRESH": "1",
             "CLAUDE_CONFIG_DIR": str(self.root / "claude"), "CODEX_HOME": str(self.root / "codex"),
             "ALETHE_ORCHESTRATE_POLICY": str(self.policy), "ALETHE_ORCHESTRATE_HOME": str(self.home),
             "ALETHE_ORCHESTRATE_PLAYBOOKS": str(self.root / "playbooks.yaml"),

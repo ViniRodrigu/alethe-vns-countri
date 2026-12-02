@@ -25,6 +25,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import quota
+import routing
+
 
 PLAN_VERSION = 1
 STATE_VERSION = 1
@@ -165,6 +169,7 @@ STRATEGIES: Dict[str, Dict[str, Any]] = {
     },
 }
 DEFAULT_POLICY: Dict[str, Any] = {
+    # leadProvider is optional; absence enables environment-based detection.
     "version": POLICY_VERSION,
     "onboarded": False,
     "backend": "auto",
@@ -1341,6 +1346,26 @@ def usage_payload(
             "cachePath": str(policy_path.with_name(USAGE_FILE)), "providers": providers}
 
 
+def refresh_usage(policy_path: Path, max_age_min: float = 15) -> Dict[str, str]:
+    """Refresh stale installed providers without letting a broken cache prevent probing."""
+    if os.environ.get("ALETHE_NO_REFRESH") == "1":
+        return {}
+    installed = available_builtin_providers()
+    probes = {
+        "codex": lambda: save_usage(policy_path, codex_quota()),
+        "claude": lambda: probe_claude_quota(policy_path),
+        "agy": lambda: probe_agy_quota(policy_path),
+    }
+    probes = {provider: probe for provider, probe in probes.items() if provider in installed}
+    try:
+        readings = usage_payload(policy_path, refresh=False)["providers"]
+    except (OSError, PlanError, ValueError):
+        readings = {}
+    policy_path.parent.mkdir(parents=True, exist_ok=True)
+    return quota.refresh_stale(readings, installed, probes, lock_dir=policy_path.parent,
+                               max_age_min=max_age_min)
+
+
 EDITOR_TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "editor.html"
 EDITOR_FILE = "alethe-playbooks.html"
 EDITOR_PLAYBOOKS_SLOT = "\n__PLAYBOOKS_YAML__\n"
@@ -2015,11 +2040,13 @@ def validate_trust(raw: Any) -> Dict[str, Any]:
 def validate_policy(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise PlanError("policy must be a JSON object")
-    unknown = set(raw) - set(DEFAULT_POLICY)
+    unknown = set(raw) - (set(DEFAULT_POLICY) | {"leadProvider"})
     if unknown:
         raise PlanError(f"unknown policy fields: {', '.join(sorted(unknown))}")
     if raw.get("version", POLICY_VERSION) != POLICY_VERSION:
         raise PlanError(f"policy.version must be {POLICY_VERSION}")
+    if "leadProvider" in raw and raw["leadProvider"] not in BUILTIN_PROVIDERS:
+        raise PlanError("policy.leadProvider must be a built-in provider name")
     onboarded = raw.get("onboarded", False)
     if not isinstance(onboarded, bool):
         raise PlanError("policy.onboarded must be a boolean")
@@ -2046,6 +2073,7 @@ def validate_policy(raw: Any) -> Dict[str, Any]:
             "policy.defaultStrategy",
         ),
         "providerSwitch": provider_switch,
+        **({"leadProvider": raw["leadProvider"]} if "leadProvider" in raw else {}),
         "agentGuard": agent_guard,
         "providerOrder": validate_provider_list(
             raw.get("providerOrder", DEFAULT_POLICY["providerOrder"]),
@@ -2084,7 +2112,10 @@ def available_builtin_providers() -> List[str]:
     ]
 
 
-def choose_provider(requested: str, worker: Dict[str, Any], policy: Dict[str, Any]) -> str:
+def choose_provider(
+    requested: str, worker: Dict[str, Any], policy: Dict[str, Any],
+    usage: Optional[dict] = None, lead: Optional[str] = None,
+) -> str:
     if requested == "custom":
         return requested
     available = available_builtin_providers()
@@ -2109,6 +2140,13 @@ def choose_provider(requested: str, worker: Dict[str, Any], policy: Dict[str, An
         if not candidates:
             needed = "read-only " if read_only else ""
             raise PlanError(f"no unconserved built-in provider can run a {needed}worker")
+        if usage is not None:
+            first_choice = worker.get("roleProviders") or ([lead] if lead else [])
+            provider, reason, _ = routing.pick_provider(candidates, usage, first_choice, policy["providerOrder"])
+            worker["routingReason"] = reason
+            if provider is None:
+                raise PlanError(reason)
+            return provider
         return candidates[0]
     if requested not in conserved:
         return requested
@@ -2400,6 +2438,13 @@ def validate_plan(
 ) -> Dict[str, Any]:
     settings = playbook_settings(policy_path)
     policy = validate_policy(policy or DEFAULT_POLICY)
+    usage = None
+    if policy_path is not None:
+        try:
+            usage = usage_payload(policy_path, refresh=False)
+        except (OSError, PlanError, ValueError):
+            pass
+    lead = routing.lead_family(os.environ, policy, available_builtin_providers())
     lead_root = checkout_root(Path.cwd()) or Path.cwd().resolve()
     cwd_roots = [lead_root, *(Path(root) for root in policy["trust"]["cwdRoots"])]
     orchestration = orchestration or current_folder()
@@ -2600,15 +2645,16 @@ def validate_plan(
         }
         if requested_provider == "custom":
             normalized.update(validate_custom(item, worker_id, policy["trust"]))
-        chosen_provider = choose_provider(requested_provider, normalized, policy)
+        chosen_provider = choose_provider(requested_provider, normalized, policy, usage, lead)
         if claude_skills and chosen_provider != "claude":
             raise PlanError(f"worker {worker_id} needs Claude skills; select Claude or remove claudeSkills")
         normalized["provider"] = chosen_provider
         if chosen_provider == requested_provider:
             normalized["routingNote"] = None
         elif requested_provider == "auto":
-            normalized["routingNote"] = (f"selected by role {role}" if role and chosen_provider in normalized["roleProviders"]
-                                         else "selected by provider order")
+            normalized["routingNote"] = normalized.get("routingReason") or (
+                f"selected by role {role}" if role and chosen_provider in normalized["roleProviders"]
+                else "selected by provider order")
         else:
             normalized["routingNote"] = (
                 f"conserved provider {requested_provider} replaced by providerSwitch=automatic"
@@ -5844,7 +5890,7 @@ def failover_target(
     worker: Dict[str, Any], usage: Dict[str, Any], policy: Dict[str, Any], tried: Sequence[str],
     blocked: bool, limits: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Optional[str]:
-    """The next provider that can take this unit: role order first, then policy.providerOrder.
+    """The next eligible provider, ordered by role or lead family, then headroom.
 
     A provider with fresh room wins. When the current one is out of quota, a provider whose quota is
     unknown (no reading or a stale one) is still better than stopping the work.
@@ -5855,20 +5901,17 @@ def failover_target(
     available = available_builtin_providers()
     conserved = set(policy["conserveProviders"])
     order = [*(worker.get("roleProviders") or []), *policy["providerOrder"]]
-    room, unknown = [], []
+    candidates = []
     for provider in dict.fromkeys(order):
         if (provider in tried or provider == worker["provider"] or provider not in available or provider in conserved
                 or (worker["mode"] == "read-only" and not PROVIDER_CAPABILITIES[provider]["readOnly"])
                 or any(tool in (limits or {}).get(provider, {}) for tool in worker.get("requires") or [])):
             continue
-        reading = usage["providers"].get(provider)
-        if not reading or reading["missing"] or reading["stale"]:
-            unknown.append(provider)
-        elif not reading["low"] and not reading["blocked"]:
-            room.append(provider)
-    if room:
-        return room[0]
-    return unknown[0] if blocked and unknown else None
+        candidates.append(provider)
+    lead = routing.lead_family(os.environ, policy, available)
+    first_choice = worker.get("roleProviders") or ([lead] if lead else [])
+    provider, _, headroom = routing.pick_provider(candidates, usage, first_choice, policy["providerOrder"])
+    return provider if blocked or (headroom is not None and headroom > 0) else None
 
 
 def moved_worker(
@@ -5920,6 +5963,7 @@ def detach_run(
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
     orchestration = run_dir.parent if run_dir and (run_dir.parent / ORCHESTRATION_FILE).is_file() else None
+    refresh_usage(policy_path)
     plan = validate_plan(read_json(plan_path), plan_path.resolve(), load_policy(policy_path), strategy,
                          policy_path, orchestration)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
@@ -5990,6 +6034,7 @@ def run_batch(
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
     orchestration = requested_run_dir.parent if requested_run_dir and (requested_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
+    refresh_usage(policy_path)
     plan = validate_plan(read_json(plan_path), plan_path.resolve(), load_policy(policy_path),
                          strategy_override, policy_path, orchestration)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
@@ -7263,6 +7308,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     probe_parser.add_argument("providers", nargs="*", choices=["codex", "claude", "agy", "kimi"])
     doctor_parser = subparsers.add_parser("doctor", help="check the environment and saved policy")
     doctor_parser.add_argument("--policy", type=Path)
+    doctor_parser.add_argument("--no-refresh", action="store_true", help="skip refreshing stale quota readings")
     for command in ("usage", "models"):
         information_parser = subparsers.add_parser(command, help=f"show provider {command} as JSON")
         information_parser.add_argument("--policy", type=Path)
@@ -7456,7 +7502,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if args.command == "doctor":
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
-            print(json.dumps(doctor_payload(policy_path), indent=2, ensure_ascii=False))
+            refresh = {} if args.no_refresh else refresh_usage(policy_path)
+            print(json.dumps({**doctor_payload(policy_path), "refresh": refresh}, indent=2, ensure_ascii=False))
             return 0
         if args.command == "report":
             runs, folder = report_target(args.runs)
@@ -7566,6 +7613,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if args.command == "validate":
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
+            refresh_usage(policy_path)
             plan = validate_plan(
                 read_json(args.plan),
                 args.plan.resolve(),
@@ -7596,6 +7644,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if args.command == "dry-run":
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
+            refresh_usage(policy_path)
             plan = validate_plan(
                 read_json(args.plan),
                 args.plan.resolve(),

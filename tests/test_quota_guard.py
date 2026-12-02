@@ -30,6 +30,7 @@ class QuotaGuardTest(unittest.TestCase):
         self.codex = self.root / "codex"
         self.codex.mkdir()
         patcher = mock.patch.dict(os.environ, {
+            "ALETHE_NO_REFRESH": "1",
             "CODEX_HOME": str(self.codex),
             "ALETHE_ORCHESTRATE_POLICY": str(self.policy),
             "ALETHE_ORCHESTRATE_HOME": str(self.root / "orchestrations"),

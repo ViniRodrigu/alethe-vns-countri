@@ -41,6 +41,7 @@ class Base(unittest.TestCase):
         self.policy = self.root / "policy.json"
         (self.root / "codex").mkdir()
         patcher = mock.patch.dict(os.environ, {
+            "ALETHE_NO_REFRESH": "1",
             "CODEX_HOME": str(self.root / "codex"),
             "ALETHE_ORCHESTRATE_POLICY": str(self.policy),
             "ALETHE_ORCHESTRATE_HOME": str(self.root / "orchestrations"),
@@ -76,6 +77,132 @@ class Base(unittest.TestCase):
 
 
 class QuotaFailoverTest(Base):
+    def routing_fixture(self, **readings):
+        self.set_policy()
+        for provider, used in readings.items():
+            self.reading(provider, used)
+        return (runner.load_policy(self.policy), runner.usage_payload(self.policy, refresh=False),
+                {"id": "unit", "provider": "codex", "mode": "read-only"})
+
+    def test_auto_unit_goes_to_lead_family_with_headroom(self):
+        policy, usage, worker = self.routing_fixture(claude=32, codex=10)
+        self.assertEqual(runner.choose_provider("auto", worker, policy, usage, "claude"), "claude")
+        self.assertIn("first choice", worker["routingReason"])
+
+    def test_auto_unit_moves_when_lead_past_threshold(self):
+        policy, usage, worker = self.routing_fixture(claude=82, codex=40)
+        self.assertEqual(runner.choose_provider("auto", worker, policy, usage, "claude"), "codex")
+
+    def test_explicit_roles_beat_lead_family(self):
+        policy, usage, worker = self.routing_fixture(claude=10, codex=50)
+        worker["roleProviders"] = ["codex"]
+        self.assertEqual(runner.choose_provider("auto", worker, policy, usage, "claude"), "codex")
+
+    def test_choose_provider_without_usage_keeps_v31_order(self):
+        policy, _, worker = self.routing_fixture()
+        self.assertEqual(runner.choose_provider("auto", worker, policy), policy["providerOrder"][0])
+
+    def test_auto_with_model_still_errors(self):
+        policy, usage, worker = self.routing_fixture(codex=10)
+        for field in ("model", "effort"):
+            with self.subTest(field=field), self.assertRaisesRegex(
+                runner.PlanError, "worker unit cannot combine provider auto with model or effort"
+            ):
+                runner.choose_provider("auto", {**worker, field: "x"}, policy, usage, "claude")
+
+    def test_explicit_provider_with_room_is_not_moved(self):
+        policy, usage, _ = self.routing_fixture(codex=50, claude=10)
+        path = self.plan("explicit")
+        plan = runner.validate_plan(runner.read_json(path), path, policy, policy_path=self.policy)
+        workers = runner.apply_quota_failover(plan["workers"], policy, self.policy, usage)
+        self.assertEqual(workers[0]["provider"], "codex")
+        self.assertIsNone(workers[0]["routingNote"])
+
+    def test_failover_prefers_most_headroom_over_order(self):
+        policy, usage, worker = self.routing_fixture(codex=97, agy=75, claude=20)
+        policy["providerOrder"] = ["agy", "claude"]
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture"}, clear=True), mock.patch.object(
+            runner, "available_builtin_providers", return_value=["codex", "claude", "agy"]
+        ):
+            # The lead is the blocked current provider, so alternatives compete on headroom.
+            self.assertEqual(runner.failover_target(worker, usage, policy, [], True), "claude")
+
+    def test_refresh_usage_survives_corrupt_usage_file(self):
+        self.policy.with_name("alethe-usage.json").write_text("{", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"ALETHE_NO_REFRESH": "0"}), \
+                mock.patch.object(runner, "codex_quota", return_value=None) as codex, \
+                mock.patch.object(runner, "probe_claude_quota", return_value=None) as claude, \
+                mock.patch.object(runner, "probe_agy_quota", return_value=None) as agy:
+            result = runner.refresh_usage(self.policy)
+        self.assertIsInstance(result, dict)
+        self.assertEqual(set(result), {"codex", "claude", "agy"})
+        for probe in (codex, claude, agy):
+            probe.assert_called_once()
+
+    def test_doctor_no_refresh_flag(self):
+        with mock.patch.object(runner, "refresh_usage", return_value={"codex": "refreshed"}) as refresh, \
+                mock.patch.object(runner, "probe_provider", side_effect=lambda provider: {
+                    "provider": provider, "installed": False,
+                }):
+            code, out, err = self.call("doctor", "--no-refresh", "--policy", self.policy)
+            self.assertEqual(code, 0, err)
+            refresh.assert_not_called()
+            self.assertEqual(json.loads(out)["refresh"], {})
+            code, out, err = self.call("doctor", "--policy", self.policy)
+            self.assertEqual(code, 0, err)
+            refresh.assert_called_once_with(self.policy)
+            self.assertEqual(json.loads(out)["refresh"], {"codex": "refreshed"})
+
+    def test_lead_provider_policy_is_optional_and_validated(self):
+        self.assertNotIn("leadProvider", runner.validate_policy({}))
+        for provider in runner.BUILTIN_PROVIDERS:
+            with self.subTest(provider=provider):
+                runner.save_policy(self.policy, {"leadProvider": provider})
+                self.assertEqual(runner.load_policy(self.policy)["leadProvider"], provider)
+        for value in (None, "auto", "custom", "unknown", "", 1, [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(runner.PlanError, "policy.leadProvider"):
+                runner.validate_policy({"leadProvider": value})
+
+    def test_validate_plan_uses_lead_policy_and_reports_routing_reason(self):
+        policy, _, _ = self.routing_fixture(codex=10, claude=32)
+        policy["leadProvider"] = "claude"
+        path = self.plan("auto", provider="auto")
+        with mock.patch.object(runner, "usage_payload", wraps=runner.usage_payload) as usage:
+            plan = runner.validate_plan(runner.read_json(path), path, policy, policy_path=self.policy)
+        usage.assert_called_once_with(self.policy, refresh=False)
+        worker = plan["workers"][0]
+        self.assertEqual(worker["provider"], "claude")
+        self.assertEqual(worker["routingNote"], worker["routingReason"])
+        self.assertIn("first choice", worker["routingNote"])
+
+    def test_refresh_usage_environment_opt_out_does_no_work(self):
+        with mock.patch.dict(os.environ, {"ALETHE_NO_REFRESH": "1"}), \
+                mock.patch.object(runner, "available_builtin_providers") as available, \
+                mock.patch.object(runner, "usage_payload") as usage, \
+                mock.patch.object(runner.quota, "refresh_stale") as refresh:
+            self.assertEqual(runner.refresh_usage(self.policy), {})
+        available.assert_not_called()
+        usage.assert_not_called()
+        refresh.assert_not_called()
+
+    def test_commands_refresh_before_validating(self):
+        path = self.plan("refresh-order")
+        for command in (("dry-run",), ("validate",), ("run",), ("run", "--detach")):
+            with self.subTest(command=command):
+                events = []
+
+                def validate(*args, **kwargs):
+                    events.append("validate")
+                    raise runner.PlanError("fixture stops before execution")
+
+                with mock.patch.object(runner, "refresh_usage", side_effect=lambda path: events.append("refresh")), \
+                        mock.patch.object(runner, "validate_plan", side_effect=validate), \
+                        mock.patch.object(runner.subprocess, "Popen", side_effect=AssertionError("no real CLI")):
+                    code, _, err = self.call(*command, path, "--policy", self.policy)
+                self.assertEqual(code, 2, err)
+                self.assertIn("fixture stops before execution", err)
+                self.assertEqual(events, ["refresh", "validate"])
+
     def test_dry_run_moves_a_unit_off_a_provider_past_the_critical_line(self):
         self.set_policy()
         self.reading("codex", 85)
@@ -97,8 +224,16 @@ class QuotaFailoverTest(Base):
     def test_a_blocked_provider_moves_even_to_a_provider_with_unknown_quota(self):
         self.set_policy()
         self.reading("codex", 97)
-        code, out, err = self.call("run", self.plan("blocked"), "--run-dir", self.root / "blocked", "--policy",
-                                   self.policy, "--strategy", "economy")
+        fake = self.root / "fake.py"
+        fake.write_text(FAKE, encoding="utf-8")
+
+        def invocation(worker, cwd, worker_dir, *args):
+            result = worker_dir / "result.md"
+            return [sys.executable, str(fake), worker["provider"], str(result)], True, "jsonl", result
+
+        with mock.patch.object(runner, "build_invocation", side_effect=invocation):
+            code, out, err = self.call("run", self.plan("blocked"), "--run-dir", self.root / "blocked", "--policy",
+                                       self.policy, "--strategy", "economy")
         # claude has no reading: still better than stopping, so the run is not refused.
         self.assertNotIn("stop line", err)
         plan = json.loads((self.root / "blocked" / "plan.json").read_text(encoding="utf-8"))
@@ -113,7 +248,7 @@ class QuotaFailoverTest(Base):
         self.assertEqual(code, 0, err)
         worker = json.loads(out)["workers"][0]
         self.assertEqual(worker["provider"], "agy")
-        self.assertEqual(worker["routingNote"], "selected by role reviewer")
+        self.assertEqual(worker["routingNote"], "agy quota unknown; no provider has fresh headroom")
 
     def test_a_unit_that_hits_its_usage_limit_mid_run_finishes_on_the_next_provider(self):
         self.set_policy()
