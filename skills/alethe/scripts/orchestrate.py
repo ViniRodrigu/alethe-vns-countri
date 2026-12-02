@@ -6571,6 +6571,44 @@ def plan_payload(
     }
 
 
+def render_plan_view(preview: Dict[str, Any], usage: Dict[str, Any], master: Optional[str]) -> str:
+    """Render a resolved dry-run preview and provider quota as Markdown."""
+    def cell(value: Any) -> str:
+        return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+    lines = [
+        f"**Playbook:** {cell(preview.get('playbook') or 'none')} · **Strategy:** {cell(preview['strategy'])}",
+        "",
+        "| Unit | AI | Model | Effort | Why |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for worker in preview["workers"]:
+        why = " — ".join(worker[key] for key in ("why", "routingNote", "tierNote") if worker.get(key))
+        provider = worker["provider"]
+        values = (worker["id"], PASSIVE_PROVIDER_LABELS.get(provider, provider),
+                  worker.get("model") or "default", worker.get("effort") or "default", why)
+        lines.append("| " + " | ".join(cell(value) for value in values) + " |")
+    lines += ["", "**Quota:**"]
+    for provider, reading in usage["providers"].items():
+        parts = []
+        known = []
+        for name, window in reading.get("windows", {}).items():
+            used = window.get("usedPercent")
+            parts.append(f"{name} {used:g}%" if used is not None else f"{name} unknown")
+            if used is not None:
+                known.append(window)
+        detail = " · ".join(parts) if parts else "unknown"
+        if known:
+            fullest = max(known, key=lambda window: window["usedPercent"])
+            reset = timestamp(fullest.get("resetsAt"))
+            if reset is not None:
+                detail += " (resets " + reset.astimezone().strftime("%a %H:%M") + ")"
+        lines.append(PASSIVE_PROVIDER_LABELS.get(provider, provider) + " " + detail)
+    if master is not None:
+        lines += ["", f"**Master keeps:** {master}"]
+    return "\n".join(lines) + "\n"
+
+
 def find_run_dirs(paths: Sequence[Path]) -> List[Path]:
     if not paths:
         runs = [
@@ -7660,6 +7698,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dry_run_parser.add_argument("--strategy", choices=list(STRATEGIES))
     dry_run_parser.add_argument("--allow-strong", action="store_true", help="allow strong-tier execution at the user's request")
     dry_run_parser.add_argument("--write", type=Path, help="save the resolved preview as JSON")
+    plan_view_parser = subparsers.add_parser("plan-view", help="show the resolved plan and quota as Markdown")
+    plan_view_parser.add_argument("plan", type=Path)
+    plan_view_parser.add_argument("--policy", type=Path)
+    plan_view_parser.add_argument("--strategy", choices=list(STRATEGIES))
+    plan_view_parser.add_argument("--allow-strong", action="store_true", help="allow strong-tier execution at the user's request")
+    plan_view_parser.add_argument("--master", help="work kept by the lead")
     run_parser = subparsers.add_parser("run", help="run a batch plan")
     run_parser.add_argument("plan", type=Path)
     run_parser.add_argument("--run-dir", type=Path)
@@ -7961,7 +8005,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             }
             print(json.dumps(summary, indent=2))
             return 0
-        if args.command == "dry-run":
+        if args.command in ("dry-run", "plan-view"):
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
             refresh_usage(policy_path)
             plan = validate_plan(
@@ -7974,6 +8018,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
             preview = plan_payload(plan, args.plan.resolve(), policy_path)
+            if args.command == "plan-view":
+                print(render_plan_view(preview, usage_payload(policy_path, refresh=False), args.master), end="")
+                return 0
             if args.write:
                 atomic_write_json(args.write, preview)
             print(
