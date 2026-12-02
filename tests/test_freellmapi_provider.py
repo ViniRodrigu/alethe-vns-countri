@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 from contextlib import closing
+from pathlib import Path
 from unittest import mock
 
 from test_failover import Base, runner
@@ -88,6 +89,31 @@ class FreeLLMProviderTest(Base):
         self.assertEqual(runner.extract_patch("```diff\r\n" + DIFF.replace("\n", "\r\n") + "```"), DIFF)
         self.assertIsNone(runner.extract_patch("no diff"))
 
+    def test_extract_files(self):
+        text = "prose\n```file:hello.txt\nhello\n\n```\n```file:src/other.py\nprint('hi')\n```\n"
+        expected = {"hello.txt": "hello\n", "src/other.py": "print('hi')\n"}
+        self.assertEqual(runner.extract_files(text), expected)
+        self.assertEqual(runner.extract_files(text.replace("\n", "\r\n")), expected)
+        self.assertIsNone(runner.extract_files("plain text"))
+
+    def test_expand_includes_current_files_and_counts_full_brief(self):
+        source = self.root / "hello.txt"
+        source.write_bytes(b"existing contents\n")
+        with mock.patch.object(runner.freellmapi, "detect", return_value=self.detected), \
+                mock.patch.object(runner.freellmapi, "catalog", return_value=[MODEL]), \
+                mock.patch.object(runner.freellmapi, "tokens_today", return_value={}), \
+                mock.patch.object(runner.freellmapi, "plan_choice", return_value=MODEL) as choice:
+            worker = runner.expand_freellmapi(
+                self.unit(cwd=str(self.root), allowedPaths=["hello.txt", "new.txt"]), "short", os.environ)
+            self.assertIn("## Current files", worker["task"])
+            self.assertIn("```file:hello.txt\nexisting contents\n```", worker["task"])
+            self.assertIn("new.txt (new file)", worker["task"])
+            self.assertEqual(choice.call_args.args[2], (len(worker["task"]) + 3) // 4)
+            source.write_bytes(b"x" * 24000)
+            with self.assertRaisesRegex(runner.PlanError, "estimated tokens; limit"):
+                runner.expand_freellmapi(self.unit(cwd=str(self.root)), "short", os.environ)
+            self.assertEqual(choice.call_count, 1)
+
     def run_proposal(self, proposal):
         self.set_policy()
         self.proposal_count = getattr(self, "proposal_count", 0) + 1
@@ -137,6 +163,34 @@ class FreeLLMProviderTest(Base):
         self.assertEqual(len(seen), 1)
         self.assertTrue(outcome["acceptance"]["passed"])
         self.assertEqual((workers / "unit" / "proposal.patch").read_text(encoding="utf-8"), DIFF)
+
+    def test_free_proposal_files_are_applied_before_acceptance(self):
+        workers, outcome, seen = self.run_proposal("```file:hello.txt\r\nhello\r\n```\r\n")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["allowedPaths"], ["hello.txt"])
+        self.assertTrue(outcome["acceptance"]["passed"])
+        self.assertEqual(json.loads((workers / "unit" / "proposal.files.json").read_text(encoding="utf-8")),
+                         {"hello.txt": "hello\n"})
+        self.assertEqual((Path(outcome["cwd"]) / "hello.txt").read_bytes(), b"hello\n")
+
+    def test_wrong_diff_counts_are_recounted(self):
+        workers, outcome, seen = self.run_proposal("```diff\n" + DIFF.replace("+1 @@", "+1,7 @@") + "```")
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(outcome["acceptance"]["passed"])
+
+    def test_unallowed_file_paths_escalate_to_cheap_paid_provider(self):
+        for path in ("other.txt", "../x", "sub/../../x", "/hello.txt", "C:\\hello.txt"):
+            with self.subTest(path=path):
+                proposal = "```file:hello.txt\nhello\n```\n```file:" + path + "\nwrong\n```"
+                workers, outcome, seen = self.run_proposal(proposal)
+                first = workers / "unit.attempt-1-freellmapi"
+                initial = json.loads((first / "outcome.json").read_text(encoding="utf-8"))
+                self.assertEqual(initial["failureKind"], "invalid_output")
+                self.assertIn(path, initial["error"])
+                self.assertEqual(len(seen), 2)
+                self.assertIn(seen[1]["provider"], runner.BUILTIN_PROVIDERS)
+                self.assertEqual(seen[1]["tier"], "cheap")
+                self.assertEqual(outcome["failover"][0]["from"], "freellmapi")
 
     def test_bad_patch_escalates_to_cheap_paid_provider(self):
         for proposal, kind in (("no diff here", "invalid_output"),

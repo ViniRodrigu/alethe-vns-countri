@@ -100,8 +100,9 @@ FREELLM_MAX_PATHS = 3
 FREELLM_MAX_BRIEF_TOKENS = 6000
 FREELLM_KEY_HINT = "[Environment]::SetEnvironmentVariable('FREELLMAPI_API_KEY','<paste>','User')"
 FREELLM_DIFF_INSTRUCTION = (
-    "Return only a unified diff that applies with `git apply` from the repository root, "
-    "inside one ```diff block, changing only the listed paths. No explanations outside the block."
+    "For each file you change or create, return its complete new contents in its own block "
+    "that starts with a line ```file:<path> (the path exactly as listed) and ends with a line ```. "
+    "Change only the listed paths. No explanations outside the blocks."
 )
 PROVIDER_CAPABILITIES: Dict[str, Dict[str, bool]] = {
     "codex": {
@@ -2488,6 +2489,23 @@ def expand_freellmapi(item: Dict[str, Any], task_text: str, env: Mapping[str, st
     errors = freellm_guard_errors(item, task_text)
     if errors:
         raise PlanError("; ".join(errors))
+    cwd = Path(item.get("cwd", ".")).expanduser().resolve()
+    current = []
+    for path in item["allowedPaths"]:
+        source = (cwd / path.replace("\\", "/")).resolve()
+        if is_inside(source, cwd) and source.is_file():
+            try:
+                content = source.read_text(encoding="utf-8", errors="replace")
+            except OSError as read_error:
+                raise PlanError(f"cannot read current file {path}: {read_error}") from read_error
+            separator = "" if content.endswith("\n") else "\n"
+            current.append(f"```file:{path}\n{content}{separator}```")
+        else:
+            current.append(f"{path} (new file)")
+    task = task_text + "\n\n## Current files\n\n" + "\n\n".join(current) + "\n\n" + FREELLM_DIFF_INSTRUCTION
+    errors = freellm_guard_errors(item, task)
+    if errors:
+        raise PlanError("; ".join(errors))
     # Refuse before detect() probes the app when no key has been authorized.
     if not env.get("FREELLMAPI_API_KEY", "").strip():
         raise PlanError("FreeLLMAPI requires a key; " + FREELLM_KEY_HINT)
@@ -2500,7 +2518,6 @@ def expand_freellmapi(item: Dict[str, Any], task_text: str, env: Mapping[str, st
     models = freellmapi.catalog(db) if db else []
     if not models:
         models = freellmapi.http_catalog(detected["baseUrl"], env["FREELLMAPI_API_KEY"].strip(), 3)
-    task = task_text + "\n\n" + FREELLM_DIFF_INSTRUCTION
     tokens = math.ceil(len(task) / 4)
     # Logical models are what the app routes and load-balances; the worker re-chooses and retries.
     model = freellmapi.plan_choice(detected, env["FREELLMAPI_API_KEY"].strip(), tokens,
@@ -2532,6 +2549,14 @@ def extract_patch(text: str) -> Optional[str]:
     normalized = text.replace("\r\n", "\n")
     match = re.search(r"^```diff[^\S\n]*\n(.*?)^```[^\S\n]*(?:\n|$)", normalized, re.MULTILINE | re.DOTALL)
     return match.group(1).rstrip("\n") + "\n" if match else None
+
+
+def extract_files(text: str) -> Optional[Dict[str, str]]:
+    normalized = text.replace("\r\n", "\n")
+    matches = re.finditer(r"^```file:(\S+)[^\S\n]*\n(.*?)^```[^\S\n]*(?:\n|$)",
+                          normalized, re.MULTILINE | re.DOTALL)
+    files = {match.group(1): match.group(2).rstrip("\n") + "\n" for match in matches}
+    return files or None
 
 
 def validate_plan(
@@ -2750,10 +2775,10 @@ def validate_plan(
             "trust": copy.deepcopy(policy["trust"]),
         }
         if requested_provider == "freellmapi":
-            expanded = expand_freellmapi({**item, "trust": normalized["trust"]}, task, os.environ)
+            expanded = expand_freellmapi({**item, "cwd": str(cwd), "trust": normalized["trust"]}, task, os.environ)
             original = copy.deepcopy(normalized)
             for key in ("provider", "command", "args", "promptTransport", "outputFormat", "freellmModel",
-                        "freellmBaseUrl", "freeProposal", "trust", "task"):
+                        "freellmBaseUrl", "freeProposal", "trust", "task", "allowedPaths"):
                 normalized[key] = expanded[key]
             normalized["freellmOriginal"] = original
             task = normalized["task"]
@@ -4714,17 +4739,38 @@ def run_worker(
             # agy refused a shell command but still edited files: the runner's own checks decide.
             status, kind, error = "succeeded", None, None
         if worker.get("freeProposal") and status == "succeeded":
-            patch = extract_patch(result_text)
-            if patch is None:
-                status, kind, error = "failed", "invalid_output", "FreeLLMAPI returned no diff block"
-            else:
-                proposal = worker_dir / "proposal.patch"
-                proposal.write_bytes(patch.encode("utf-8"))
-                try:
-                    run_git(cwd, ["apply", "--check", str(proposal)])
-                    run_git(cwd, ["apply", str(proposal)])
-                except (OSError, PlanError) as patch_error:
-                    status, kind, error = "failed", "invalid_output", str(patch_error)
+            files = extract_files(result_text)
+            try:
+                if files:
+                    def normalize_file_path(path):
+                        path = path.replace("\\", "/")
+                        while path.startswith("./"):
+                            path = path[2:]
+                        return path
+
+                    allowed = {normalize_file_path(path) for path in worker.get("allowedPaths", [])}
+                    for path in files:
+                        relative = normalize_file_path(path)
+                        if (relative.startswith("/") or re.match(r"^[A-Za-z]:", relative)
+                                or ".." in relative.split("/") or relative not in allowed
+                                or not is_inside((cwd / relative).resolve(), cwd.resolve())):
+                            raise PlanError(f"FreeLLMAPI returned invalid file path: {path}")
+                    (worker_dir / "proposal.files.json").write_bytes(
+                        json.dumps(files, ensure_ascii=False).encode("utf-8"))
+                    for path, content in files.items():
+                        target = cwd / normalize_file_path(path)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(content.encode("utf-8"))
+                else:
+                    patch = extract_patch(result_text)
+                    if patch is None:
+                        raise PlanError("FreeLLMAPI returned no file blocks or diff")
+                    proposal = worker_dir / "proposal.patch"
+                    proposal.write_bytes(patch.encode("utf-8"))
+                    run_git(cwd, ["apply", "--recount", "--check", str(proposal)])
+                    run_git(cwd, ["apply", "--recount", str(proposal)])
+            except (OSError, PlanError) as proposal_error:
+                status, kind, error = "failed", "invalid_output", str(proposal_error)
         if guard and guard_root is not None and guard_before is not None:
             guard_after = checkout_snapshot(guard_root, ignore=[run_dir])
             if guard_after is None:
