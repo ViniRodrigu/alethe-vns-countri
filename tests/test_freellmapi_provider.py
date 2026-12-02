@@ -64,7 +64,8 @@ class FreeLLMProviderTest(Base):
     def test_expand_builds_custom_worker(self):
         with mock.patch.object(runner.freellmapi, "detect", return_value=self.detected), \
                 mock.patch.object(runner.freellmapi, "catalog", return_value=[MODEL]), \
-                mock.patch.object(runner.freellmapi, "tokens_today", return_value={}):
+                mock.patch.object(runner.freellmapi, "tokens_today", return_value={}), \
+                mock.patch.object(runner.freellmapi, "plan_choice", return_value=MODEL):
             worker = runner.expand_freellmapi(self.unit(), "short", os.environ)
         self.assertEqual(worker["provider"], "custom")
         self.assertEqual(worker["command"], sys.executable)
@@ -77,7 +78,8 @@ class FreeLLMProviderTest(Base):
         self.assertNotIn("fixture-secret", json.dumps(worker))
         with mock.patch.object(runner.freellmapi, "detect", return_value=self.detected), \
                 mock.patch.object(runner.freellmapi, "catalog", return_value=[{**MODEL, "context": 1}]), \
-                mock.patch.object(runner.freellmapi, "tokens_today", return_value={}):
+                mock.patch.object(runner.freellmapi, "tokens_today", return_value={}), \
+                mock.patch.object(runner.freellmapi, "plan_choice", return_value=None):
             with self.assertRaisesRegex(runner.PlanError, "estimated input tokens; largest available context 1"):
                 runner.expand_freellmapi(self.unit(), "short", os.environ)
 
@@ -98,7 +100,7 @@ class FreeLLMProviderTest(Base):
         fake.write_text("import json, os, sys\nfrom pathlib import Path\n"
                         "sys.stdin.read()\n"
                         "if sys.argv[1] == 'custom':\n"
-                        "    assert os.environ['FREELLMAPI_MODEL'] == 'fixture:free'\n"
+                        "    assert 'FREELLMAPI_MODEL' not in os.environ\n"
                         "    assert os.environ['FREELLMAPI_BASE_URL'] == 'http://127.0.0.1:1/v1'\n"
                         "    text = " + repr(proposal) + "\n"
                         "else:\n"
@@ -117,6 +119,7 @@ class FreeLLMProviderTest(Base):
         with mock.patch.object(runner.freellmapi, "detect", return_value=self.detected), \
                 mock.patch.object(runner.freellmapi, "catalog", return_value=[MODEL]), \
                 mock.patch.object(runner.freellmapi, "tokens_today", return_value={}), \
+                mock.patch.object(runner.freellmapi, "plan_choice", return_value=MODEL), \
                 mock.patch.object(runner, "build_invocation", side_effect=invocation):
             code, _, err = self.call("run", plan, "--run-dir", run_dir, "--policy", self.policy)
         self.assertEqual(code, 0, err)

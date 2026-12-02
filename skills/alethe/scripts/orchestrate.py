@@ -2500,10 +2500,11 @@ def expand_freellmapi(item: Dict[str, Any], task_text: str, env: Mapping[str, st
     models = freellmapi.catalog(db) if db else []
     if not models:
         models = freellmapi.http_catalog(detected["baseUrl"], env["FREELLMAPI_API_KEY"].strip(), 3)
-    used = freellmapi.tokens_today(db, dt.date.today().isoformat()) if db else {}
     task = task_text + "\n\n" + FREELLM_DIFF_INSTRUCTION
     tokens = math.ceil(len(task) / 4)
-    model = freellmapi.choose_model(tokens, freellmapi.DEFAULT_MAX_OUTPUT, models, used)
+    # Logical models are what the app routes and load-balances; the worker re-chooses and retries.
+    model = freellmapi.plan_choice(detected, env["FREELLMAPI_API_KEY"].strip(), tokens,
+                                   freellmapi.DEFAULT_MAX_OUTPUT, dt.date.today().isoformat())
     if model is None:
         contexts = []
         for entry in models:
@@ -4677,8 +4678,9 @@ def run_worker(
                 return settle(status="skipped", error="stopped on request", failureKind="stopped")
             environment = worker_environment(worker["provider"], worker.get("trust"))
             if worker.get("freeProposal"):
-                environment.update(FREELLMAPI_MODEL=worker["freellmModel"],
-                                   FREELLMAPI_BASE_URL=worker["freellmBaseUrl"])
+                # No FREELLMAPI_MODEL: the worker picks among logical models and retries the next on 5xx/429.
+                environment.pop("FREELLMAPI_MODEL", None)
+                environment.update(FREELLMAPI_BASE_URL=worker["freellmBaseUrl"])
             process = start_process(args, cwd, stdin_mode, stdout_file, stderr_file, environment)
             registry.add(process)
             outcome["pid"] = process.pid

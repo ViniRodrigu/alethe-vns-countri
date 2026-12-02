@@ -11,6 +11,7 @@ import unittest
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/alethe/scripts/freellmapi.py"
@@ -138,6 +139,46 @@ class FreeLLMAPIDiscoveryTest(unittest.TestCase):
                 excluded = dict(tied[0], model="model-" + word.upper())
                 self.assertIsNone(freellmapi.choose_model(3000, 2048, [excluded], {}))
 
+    def test_rank_logical_normalizes_and_preserves_quota_source(self):
+        logical = [{"model": "glm-5.3-flash", "context": 800000},
+                   {"model": "unrelated", "context": 32000}]
+        for name in ("GLM-5.3-FLASH:free", "free/glm-5.3-flash",
+                     "vendor/free/glm-5.3-flash", "glm-5.3-flash-fast", "glm-5.3-flash:fast"):
+            with self.subTest(name=name):
+                ranked = freellmapi.rank_logical(logical, [
+                    {"model": "glm-5.3-flashx", "rank": 0, "tpd": 0},
+                    {"model": name, "rank": 2, "tpd": 100},
+                    {"model": "glm-5.3-flash:free", "rank": 5, "tpd": 200},
+                ])
+                self.assertEqual(ranked[0]["rank"], 2)
+                self.assertEqual(ranked[0]["tpd"], 100)
+                self.assertEqual(ranked[1]["rank"], 10**6)
+                chosen = freellmapi.choose_models(100, 100, ranked, {name: 100})
+                self.assertEqual([row["model"] for row in chosen], ["unrelated"])
+
+    def test_choose_models_exclusions_order_and_limit(self):
+        names = ["auto", "fusion", "kilo-auto", "free-router", "Claude-sonnet-4-5", "gpt-4o"]
+        names += ["model-" + word for word in freellmapi.EXCLUDED_MODEL_WORDS]
+        models = [{"model": name, "context": 32000, "rank": 0} for name in names]
+        models += [{"model": name, "context": 32000, "rank": rank}
+                   for name, rank in (("c", 3), ("a", 1), ("b", 1), ("d", 4))]
+        chosen = freellmapi.choose_models(100, 100, models, {"a": 10})
+        self.assertEqual([row["model"] for row in chosen], ["b", "a", "c"])
+        self.assertEqual(len(freellmapi.choose_models(100, 100, models, {}, limit=2)), 2)
+        self.assertEqual(freellmapi.choose_models(100, 100, models, {}, limit=0), [])
+
+    def test_plan_choice_prefers_logical_and_falls_back_to_db(self):
+        fixture_db(self.db)
+        detected = {"dbPath": str(self.db), "baseUrl": "http://127.0.0.1:1/v1"}
+        with mock.patch.object(freellmapi, "logical_models", return_value=[
+                {"model": "glm", "context": 800000}]) as api:
+            choice = freellmapi.plan_choice(detected, "fixture-key", 100, 100, "2026-12-02")
+            self.assertEqual((choice["model"], choice["rank"]), ("glm", 5))
+            api.assert_called_once_with(detected["baseUrl"], "fixture-key")
+        with mock.patch.object(freellmapi, "logical_models", return_value=[]):
+            self.assertEqual(freellmapi.plan_choice(detected, "fixture-key", 100, 100,
+                                                   "2026-12-02")["model"], "glm:free")
+
 
 class FreeLLMAPIWorkerTest(unittest.TestCase):
     def setUp(self):
@@ -147,10 +188,11 @@ class FreeLLMAPIWorkerTest(unittest.TestCase):
         self.config = self.root / "config.json"
         self.requests = []
         self.get_requests = []
-        self.models_response = {"data": [{"id": "api:free", "intelligence_rank": 2,
+        self.models_response = {"data": [{"id": "api:free", "available": True, "intelligence_rank": 2,
                                           "context_window": 32000, "tpd_limit": 0}]}
         self.probe_status = 401
         self.status = 200
+        self.model_status = {}
         self.delay = 0
         self.response = {
             "choices": [{"finish_reason": "stop", "message": {"content": "STATUS: DONE\nSUMMARY: Proposal"}}],
@@ -171,7 +213,7 @@ class FreeLLMAPIWorkerTest(unittest.TestCase):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fixture.requests.append((self.path, self.headers["Authorization"], body))
                 time.sleep(fixture.delay)
-                self.send_response(fixture.status)
+                self.send_response(fixture.model_status.get(body["model"], fixture.status))
                 if fixture.status == 307:
                     self.send_header("Location", "/unexpected")
                 self.end_headers()
@@ -213,10 +255,65 @@ class FreeLLMAPIWorkerTest(unittest.TestCase):
 
     def test_main_auto_selects_model_and_base_url(self):
         fixture_db(self.root / "freeapi.db")
+        self.models_response = {"data": []}
         result = self.invoke_auto()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.requests[0][2]["model"], "glm:free")
         self.assertEqual(self.requests[0][2]["max_tokens"], 2048)
+
+    def test_logical_models_filters_and_context_fallback(self):
+        self.models_response = {"data": [
+            {"id": "first", "available": True, "context_window": 32000},
+            {"id": "fallback", "available": True, "context_window": None, "context_length": 64000},
+            {"id": "offline", "available": False, "context_window": 32000},
+            {"id": "unknown", "available": True},
+            {"id": "invalid", "available": True, "context_window": True},
+        ]}
+        self.assertEqual(freellmapi.logical_models(self.env["FREELLMAPI_BASE_URL"], "fixture-secret"),
+                         [{"model": "first", "context": 32000}, {"model": "fallback", "context": 64000}])
+
+    def test_main_retries_logical_models_in_rank_order(self):
+        fixture_db(self.root / "freeapi.db")
+        self.models_response = {"data": [
+            {"id": "other", "available": True, "context_window": 64000},
+            {"id": "glm", "available": True, "context_window": 32000},
+        ]}
+        self.model_status = {"glm": 503}
+        result = self.invoke_auto()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([request[2]["model"] for request in self.requests], ["glm", "other"])
+
+    def test_main_stops_after_three_retryable_failures(self):
+        self.models_response = {"data": [
+            {"id": name, "available": True, "context_window": 32000}
+            for name in ("first", "second", "third", "fourth")
+        ]}
+        self.status = 503
+        result = self.invoke_auto()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"FreeLLMAPI HTTP 503", result.stderr)
+        self.assertEqual([request[2]["model"] for request in self.requests], ["first", "second", "third"])
+
+    def test_main_checks_context_for_each_retry_candidate(self):
+        self.models_response = {"data": [
+            {"id": name, "available": True, "context_window": context}
+            for name, context in (("first", 32000), ("too-small", 3276), ("last", 64000))
+        ]}
+        for status in (429, 502, 504, 500, 400):
+            with self.subTest(status=status):
+                self.requests.clear()
+                self.model_status = {"first": status}
+                result = self.invoke_auto()
+                self.assertEqual(result.returncode, int(status == 400), result.stderr)
+                expected = ["first"] if status == 400 else ["first", "last"]
+                self.assertEqual([request[2]["model"] for request in self.requests], expected)
+
+    def test_logical_models_tolerates_invalid_lists_and_errors(self):
+        for response in ({"data": None}, [], {"data": [None, {}, {"id": 3, "available": True}]}):
+            with self.subTest(response=response):
+                self.models_response = response
+                self.assertEqual(freellmapi.logical_models(self.env["FREELLMAPI_BASE_URL"], "key"), [])
+        self.assertEqual(freellmapi.logical_models("invalid", "key"), [])
 
     def test_main_falls_back_to_http_catalog(self):
         with closing(sqlite3.connect(str(self.root / "freeapi.db"))) as db, db:
@@ -252,6 +349,7 @@ class FreeLLMAPIWorkerTest(unittest.TestCase):
 
     def test_main_rejects_brief_that_fits_no_model(self):
         fixture_db(self.root / "freeapi.db")
+        self.models_response = {"data": []}
         result = self.invoke_auto("--input-tokens", "60000")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(b"No FreeLLMAPI model fits this brief", result.stderr)

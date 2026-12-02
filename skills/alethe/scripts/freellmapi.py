@@ -117,20 +117,53 @@ def tokens_today(db_path: Path, today: str) -> Dict[str, int]:
         return {}
 
 
-def choose_model(input_tokens: int, max_output: int, models: Sequence[Mapping[str, Any]],
-                 used_today: Mapping[str, int]) -> Optional[Dict[str, Any]]:
+def rank_logical(logical: Sequence[Mapping[str, Any]],
+                 db_models: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Attach upstream ranks and the quota source without changing API routing IDs."""
+    def normalized(name):
+        name = name.lower()
+        if name.endswith(":free"):
+            name = name[:-5]
+        return name.rsplit("/", 1)[-1]
+
+    ranked = []
+    for model in logical:
+        candidate = dict(model, rank=10**6, tpd=0)
+        name = normalized(model["model"])
+        matches = []
+        for row in db_models:
+            if not isinstance(row.get("model"), str):
+                continue
+            db_name = normalized(row["model"])
+            if db_name == name or db_name.startswith((name + "-", name + ":")):
+                try:
+                    matches.append((int(row["rank"]), row))
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    continue
+        if matches:
+            rank, best = min(matches, key=lambda item: item[0])
+            candidate.update(rank=rank, tpd=best.get("tpd", 0), usage_model=best["model"])
+        ranked.append(candidate)
+    return ranked
+
+
+def choose_models(input_tokens: int, max_output: int, models: Sequence[Mapping[str, Any]],
+                  used_today: Mapping[str, int], limit: int = 3) -> List[Dict[str, Any]]:
     candidates = []
     for model in models:
         name = model.get("model")
         if not isinstance(name, str) or not name.strip():
             continue
-        if any(word in name.lower() for word in EXCLUDED_MODEL_WORDS):
+        lower = name.lower()
+        if (lower in {"auto", "fusion", "kilo-auto", "free-router"}
+                or lower.startswith(("claude-", "gpt-4"))
+                or any(word in lower for word in EXCLUDED_MODEL_WORDS)):
             continue
         try:
             context = int(model["context"])
             rank = int(model["rank"])
             tpd = int(model.get("tpd") or 0)
-            used = int(used_today.get(name, 0))
+            used = int(used_today.get(model.get("usage_model", name), 0))
         except (KeyError, ValueError, TypeError, OverflowError):
             continue
         if context < 2 * (input_tokens + max_output) or (tpd > 0 and used >= tpd):
@@ -138,11 +171,23 @@ def choose_model(input_tokens: int, max_output: int, models: Sequence[Mapping[st
         candidate = dict(model)
         candidate.update(context=context, rank=rank, tpd=tpd)
         candidates.append((rank, used, candidate))
-    return min(candidates, key=lambda item: item[:2])[2] if candidates else None
+    return [item[2] for item in sorted(candidates, key=lambda item: item[:2])[:max(0, limit)]]
 
 
-def http_catalog(base_url, key, timeout):
-    """Read the available catalog when the local SQLite schema is unavailable."""
+def choose_model(input_tokens: int, max_output: int, models: Sequence[Mapping[str, Any]],
+                 used_today: Mapping[str, int]) -> Optional[Dict[str, Any]]:
+    candidates = choose_models(input_tokens, max_output, models, used_today, limit=1)
+    return candidates[0] if candidates else None
+
+
+def logical_models(base_url: str, key: str, timeout: float = 5) -> List[dict]:
+    """Return available logical IDs with a context window verified by the API."""
+    return [{"model": row["model"], "context": row["context"]}
+            for row in http_catalog(base_url, key, timeout)]
+
+
+def http_catalog(base_url, key, timeout=5):
+    """Read available API models; retain catalog fields for existing callers."""
     try:
         completion_url(base_url)
         request = Request(base_url.rstrip("/") + "/models?available=true",
@@ -156,16 +201,34 @@ def http_catalog(base_url, key, timeout):
         rows = data.get("data", []) if isinstance(data, dict) else []
         if not isinstance(rows, list):
             return []
-        return [{"model": row.get("id", row.get("model_id")), "platform": row.get("platform"),
+        models = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("available") is not True:
+                continue
+            name = row.get("id")
+            context = row.get("context_window")
+            if type(context) is not int:
+                context = row.get("context_length")
+            if not isinstance(name, str) or not name.strip() or type(context) is not int:
+                continue
+            models.append({"model": name, "platform": row.get("platform"),
                  "rank": row.get("intelligence_rank", row.get("rank", sys.maxsize)),
-                 "context": row.get("context_window", row.get("context", row.get("context_length", 0))),
-                 "tpd": row.get("tpd_limit", row.get("tpd", 0))}
-                for row in rows if isinstance(row, dict) and row.get("enabled", True)]
+                 "context": context, "tpd": row.get("tpd_limit", row.get("tpd", 0))})
+        return models
     except HTTPError as error:
         error.close()
         return []
     except (OSError, HTTPException, ValueError, TypeError):
         return []
+
+
+def plan_choice(detected, key, input_tokens, max_output, today) -> Optional[dict]:
+    """Prefer logical models for a future plan-time provider integration."""
+    db = Path(detected["dbPath"]) if detected.get("dbPath") else None
+    models = catalog(db) if db is not None else []
+    used = tokens_today(db, today) if db is not None else {}
+    logical = logical_models(detected["baseUrl"], key) if detected.get("baseUrl") else []
+    return choose_model(input_tokens, max_output, rank_logical(logical, models) if logical else models, used)
 
 
 TIMEOUT_ERRNOS = {errno.ETIMEDOUT, 10060}
@@ -241,6 +304,7 @@ def main():
     base_url = os.environ.get("FREELLMAPI_BASE_URL", "").strip()
     if not key:
         parser.error("Set FREELLMAPI_API_KEY, FREELLMAPI_MODEL and FREELLMAPI_BASE_URL.")
+    candidates = [{"model": model, "context": args.context_tokens}]
     needs_catalog = not model or args.context_tokens is None
     if needs_catalog or not base_url:
         detected = detect(os.environ)
@@ -249,11 +313,15 @@ def main():
         db_path = Path(detected["dbPath"]) if detected["dbPath"] else None
         models = catalog(db_path) if db_path is not None else []
         used = tokens_today(db_path, date.today().isoformat()) if db_path is not None else {}
-        if not models and base_url:
-            models = http_catalog(base_url, key, args.timeout)
+        logical = logical_models(base_url, key) if base_url and (not model or not models) else []
+        if logical and not model:
+            models = rank_logical(logical, models)
+        elif not models:
+            models = rank_logical(logical, [])
         eligible = [item for item in models if item["model"] == model] if model else models
-        chosen = choose_model(args.input_tokens, args.max_output_tokens, eligible, used)
-        if chosen is None:
+        candidates = choose_models(args.input_tokens, args.max_output_tokens, eligible, used,
+                                   limit=1 if model else 3)
+        if not candidates:
             contexts = []
             for item in eligible:
                 try:
@@ -264,8 +332,7 @@ def main():
                   f"(estimated input: {args.input_tokens} tokens; "
                   f"largest available context: {max(contexts, default=0)} tokens)", file=sys.stderr)
             return 1
-        model = chosen["model"]
-        args.context_tokens = chosen["context"]
+        model = candidates[0]["model"]
     if not base_url:
         parser.error("Set FREELLMAPI_BASE_URL or open the FreeLLMAPI app with a configured port.")
     if model.lower() in {"auto", "fusion"} or model.lower().startswith(("auto:", "fusion:")):
@@ -278,35 +345,40 @@ def main():
     task = sys.stdin.buffer.read().decode("utf-8")
     if not task.strip():
         parser.error("Provide the approved brief through stdin.")
-    request = Request(
-        url,
-        data=json.dumps({
-            "model": model,
-            "messages": [{"role": "user", "content": task}],
-            "stream": False,
-            "max_tokens": args.max_output_tokens,
-        }).encode("utf-8"),
-        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
-    )
-    try:
-        opener = build_opener(ProxyHandler({}), NoRedirects())
-        with opener.open(request, timeout=args.timeout) as response:
-            body = response.read(MAX_RESPONSE_BYTES + 1)
-        if len(body) > MAX_RESPONSE_BYTES:
-            raise ValueError("FreeLLMAPI response exceeded the size limit.")
-        event = proposal_event(json.loads(body))
-    except HTTPError as error:
-        print(f"FreeLLMAPI HTTP {error.code}", file=sys.stderr)
-        error.close()
-        return 1
-    except (OSError, HTTPException) as error:
-        # Windows can surface a read timeout as URLError, socket.timeout, WinError 10060 or a reset.
-        print("FreeLLMAPI request timed out" if is_timeout(error)
-              else "FreeLLMAPI connection failed", file=sys.stderr)
-        return 1
-    except (ValueError, KeyError, IndexError, TypeError):
-        print("FreeLLMAPI returned an invalid, incomplete or oversized proposal", file=sys.stderr)
-        return 1
+    for index, candidate in enumerate(candidates):
+        request = Request(
+            url,
+            data=json.dumps({
+                "model": candidate["model"],
+                "messages": [{"role": "user", "content": task}],
+                "stream": False,
+                "max_tokens": args.max_output_tokens,
+            }).encode("utf-8"),
+            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+        )
+        try:
+            opener = build_opener(ProxyHandler({}), NoRedirects())
+            with opener.open(request, timeout=args.timeout) as response:
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(body) > MAX_RESPONSE_BYTES:
+                raise ValueError("FreeLLMAPI response exceeded the size limit.")
+            event = proposal_event(json.loads(body))
+            break
+        except HTTPError as error:
+            code = error.code
+            error.close()
+            if code in {503, 429, 502, 504, 500} and index + 1 < len(candidates):
+                continue
+            print(f"FreeLLMAPI HTTP {code}", file=sys.stderr)
+            return 1
+        except (OSError, HTTPException) as error:
+            # Windows may surface read timeouts as URLError or WinError 10060.
+            print("FreeLLMAPI request timed out" if is_timeout(error)
+                  else "FreeLLMAPI connection failed", file=sys.stderr)
+            return 1
+        except (ValueError, KeyError, IndexError, TypeError):
+            print("FreeLLMAPI returned an invalid, incomplete or oversized proposal", file=sys.stderr)
+            return 1
 
     print(json.dumps(event))
     return 0
