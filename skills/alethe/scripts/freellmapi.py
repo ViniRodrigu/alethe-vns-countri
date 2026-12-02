@@ -6,18 +6,166 @@ import os
 import sys
 import errno
 import socket
+import sqlite3
+from contextlib import closing
+from datetime import date
 from http.client import HTTPException
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+DEFAULT_MAX_OUTPUT = 2048
+EXCLUDED_MODEL_WORDS = ("ocr", "embed", "tts", "whisper", "image", "vision")
 
 
 class NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def config_paths(env: Mapping[str, str], platform: str = sys.platform) -> List[Path]:
+    paths = []
+    if env.get("ALETHE_FREELLMAPI_CONFIG"):
+        paths.append(Path(env["ALETHE_FREELLMAPI_CONFIG"]))
+    home = Path(env.get("HOME") or env.get("USERPROFILE") or Path.home())
+    if platform == "win32":
+        root = Path(env["APPDATA"]) if env.get("APPDATA") else home / "AppData" / "Roaming"
+    elif platform == "darwin":
+        root = home / "Library" / "Application Support"
+    else:
+        root = Path(env["XDG_CONFIG_HOME"]) if env.get("XDG_CONFIG_HOME") else home / ".config"
+    paths.append(root / "FreeLLMAPI" / "config.json")
+    return paths
+
+
+def db_path_for(config: Path) -> Path:
+    return config.parent / "freeapi.db"
+
+
+def http_status(url: str, timeout: float = 3) -> Optional[int]:
+    try:
+        opener = build_opener(ProxyHandler({}), NoRedirects())
+        with opener.open(url, timeout=timeout) as response:
+            return response.status
+    except HTTPError as error:
+        status = error.code
+        error.close()
+        return status
+    except (OSError, HTTPException, ValueError):
+        return None
+
+
+def detect(env: Mapping[str, str], paths: Optional[Sequence[Path]] = None,
+           probe: Callable[[str], Optional[int]] = http_status) -> Dict[str, Any]:
+    base_url = env.get("FREELLMAPI_BASE_URL", "").strip() or None
+    installed = False
+    db_path = None
+    for config in config_paths(env) if paths is None else paths:
+        config = Path(config)
+        try:
+            if not config.is_file():
+                continue
+            installed = True
+            candidate_db = db_path_for(config)
+            if db_path is None and candidate_db.is_file():
+                db_path = str(candidate_db)
+            data = json.loads(config.read_text(encoding="utf-8"))
+            port = data.get("port") if isinstance(data, dict) else None
+            if type(port) is not int or not 1 <= port <= 65535:
+                continue
+            base_url = base_url or f"http://127.0.0.1:{port}/v1"
+            db_path = str(candidate_db) if candidate_db.is_file() else None
+            break
+        except (OSError, ValueError):
+            continue
+    running = False
+    if base_url:
+        try:
+            completion_url(base_url)
+            running = probe(base_url.rstrip("/") + "/models") in (200, 401)
+        except (OSError, HTTPException, ValueError):
+            pass
+    return {"installed": installed, "running": running, "baseUrl": base_url,
+            "hasKey": bool(env.get("FREELLMAPI_API_KEY", "").strip()), "dbPath": db_path}
+
+
+def catalog(db_path: Path) -> List[Dict[str, Any]]:
+    try:
+        # as_uri escapes spaces, '?' and '#' in app paths; mode=ro never creates a DB.
+        with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=0)) as db:
+            rows = db.execute("SELECT model_id, platform, intelligence_rank, context_window, tpd_limit "
+                              "FROM models WHERE enabled = 1").fetchall()
+        return [dict(zip(("model", "platform", "rank", "context", "tpd"), row)) for row in rows]
+    except (OSError, ValueError, sqlite3.Error):
+        return []
+
+
+def tokens_today(db_path: Path, today: str) -> Dict[str, int]:
+    try:
+        with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=0)) as db:
+            rows = db.execute("SELECT model_id, SUM(tokens) FROM rate_limit_usage "
+                              "WHERE kind = 'tokens' AND substr(created_at, 1, ?) = ? GROUP BY model_id",
+                              (len(today), today)).fetchall()
+        return {model: int(tokens) for model, tokens in rows}
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return {}
+
+
+def choose_model(input_tokens: int, max_output: int, models: Sequence[Mapping[str, Any]],
+                 used_today: Mapping[str, int]) -> Optional[Dict[str, Any]]:
+    candidates = []
+    for model in models:
+        name = model.get("model")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if any(word in name.lower() for word in EXCLUDED_MODEL_WORDS):
+            continue
+        try:
+            context = int(model["context"])
+            rank = int(model["rank"])
+            tpd = int(model.get("tpd") or 0)
+            used = int(used_today.get(name, 0))
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+        if context < 2 * (input_tokens + max_output) or (tpd > 0 and used >= tpd):
+            continue
+        candidate = dict(model)
+        candidate.update(context=context, rank=rank, tpd=tpd)
+        candidates.append((rank, used, candidate))
+    return min(candidates, key=lambda item: item[:2])[2] if candidates else None
+
+
+def http_catalog(base_url, key, timeout):
+    """Read the available catalog when the local SQLite schema is unavailable."""
+    try:
+        completion_url(base_url)
+        request = Request(base_url.rstrip("/") + "/models?available=true",
+                          headers={"Authorization": "Bearer " + key})
+        opener = build_opener(ProxyHandler({}), NoRedirects())
+        with opener.open(request, timeout=timeout) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(body) > MAX_RESPONSE_BYTES:
+            return []
+        data = json.loads(body)
+        rows = data.get("data", []) if isinstance(data, dict) else []
+        if not isinstance(rows, list):
+            return []
+        return [{"model": row.get("id", row.get("model_id")), "platform": row.get("platform"),
+                 "rank": row.get("intelligence_rank", row.get("rank", sys.maxsize)),
+                 "context": row.get("context_window", row.get("context", row.get("context_length", 0))),
+                 "tpd": row.get("tpd_limit", row.get("tpd", 0))}
+                for row in rows if isinstance(row, dict) and row.get("enabled", True)]
+    except HTTPError as error:
+        error.close()
+        return []
+    except (OSError, HTTPException, ValueError, TypeError):
+        return []
 
 
 TIMEOUT_ERRNOS = {errno.ETIMEDOUT, 10060}
@@ -78,20 +226,48 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--approved-context", action="store_true", required=True)
     parser.add_argument("--input-tokens", type=int, required=True, help="Estimated input for the full request.")
-    parser.add_argument("--context-tokens", type=int, required=True, help="Context window verified for the configured model.")
-    parser.add_argument("--max-output-tokens", type=int, required=True)
+    parser.add_argument("--context-tokens", type=int, help="Context window verified for the configured model.")
+    parser.add_argument("--max-output-tokens", type=int, default=DEFAULT_MAX_OUTPUT)
     parser.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args()
-    if min(args.input_tokens, args.context_tokens, args.max_output_tokens, args.timeout) < 1:
+    if min(args.input_tokens, args.max_output_tokens, args.timeout) < 1 or (
+            args.context_tokens is not None and args.context_tokens < 1):
         parser.error("Token limits and timeout must be positive.")
-    if args.input_tokens + args.max_output_tokens > args.context_tokens:
+    if args.context_tokens is not None and args.input_tokens + args.max_output_tokens > args.context_tokens:
         parser.error("Estimated input and requested output exceed the configured model context.")
 
     key = os.environ.get("FREELLMAPI_API_KEY", "").strip()
     model = os.environ.get("FREELLMAPI_MODEL", "").strip()
     base_url = os.environ.get("FREELLMAPI_BASE_URL", "").strip()
-    if not key or not model or not base_url:
+    if not key:
         parser.error("Set FREELLMAPI_API_KEY, FREELLMAPI_MODEL and FREELLMAPI_BASE_URL.")
+    needs_catalog = not model or args.context_tokens is None
+    if needs_catalog or not base_url:
+        detected = detect(os.environ)
+        base_url = base_url or detected["baseUrl"]
+    if needs_catalog:
+        db_path = Path(detected["dbPath"]) if detected["dbPath"] else None
+        models = catalog(db_path) if db_path is not None else []
+        used = tokens_today(db_path, date.today().isoformat()) if db_path is not None else {}
+        if not models and base_url:
+            models = http_catalog(base_url, key, args.timeout)
+        eligible = [item for item in models if item["model"] == model] if model else models
+        chosen = choose_model(args.input_tokens, args.max_output_tokens, eligible, used)
+        if chosen is None:
+            contexts = []
+            for item in eligible:
+                try:
+                    contexts.append(int(item["context"]))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    pass
+            print("No FreeLLMAPI model fits this brief "
+                  f"(estimated input: {args.input_tokens} tokens; "
+                  f"largest available context: {max(contexts, default=0)} tokens)", file=sys.stderr)
+            return 1
+        model = chosen["model"]
+        args.context_tokens = chosen["context"]
+    if not base_url:
+        parser.error("Set FREELLMAPI_BASE_URL or open the FreeLLMAPI app with a configured port.")
     if model.lower() in {"auto", "fusion"} or model.lower().startswith(("auto:", "fusion:")):
         parser.error("Select an explicit model with a verified context window.")
     try:
