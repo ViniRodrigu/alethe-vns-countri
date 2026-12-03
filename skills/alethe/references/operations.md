@@ -371,7 +371,9 @@ Besides its status, error, session, metrics and diff, `outcome.json` carries:
 - `costCapUsd`, `diffError` and `sharedCheckoutWith`.
 - `scopeViolations` and `acceptance`: see "Operator guards" below.
 - `environmentIssue`: the first log or result line showing a missing or denied program, and
-  `revertedFiles`: what the runner undid after a read-only worker wrote.
+  `revertedFiles`: what the runner undid after a read-only worker wrote (empty in a shared checkout).
+  `readOnlyWrites` lists the changed paths that were clean when the worker started, including
+  changes left in a shared checkout.
 
 ## Operator guards
 
@@ -497,9 +499,11 @@ narrower task or corrected invocation addresses a specific cause:
   fix the environment or move only this unit; keep the other units delegated. The runner records
   the provider and the `requires` entries it could not reach in `provider-limits.json`, next to
   the policy, and dry runs warn for seven days.
-- `read_only_violation`: a read-only worker wrote to the checkout. The runner reverts files that
-  were clean when it started, saves tracked edits in `readonly-violation.patch` and new files under
-  `readonly-violation/`, and leaves files that were already dirty for you to inspect.
+- `read_only_violation`: the checkout changed while a read-only worker ran. The runner saves
+  tracked edits in `readonly-violation.patch` and new files under `readonly-violation/` for paths
+  that were clean when it started, and lists them in `readOnlyWrites`. Read-only workers run in
+  the shared checkout, where someone else may be editing, so the runner leaves the files as they
+  are: check `readOnlyWrites` and undo with the saved patch only what the worker wrote.
 
 A partial writer diff is untrusted until reviewed.
 

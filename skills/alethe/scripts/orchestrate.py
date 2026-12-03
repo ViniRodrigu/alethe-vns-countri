@@ -256,7 +256,7 @@ FAILURE_HINTS = {
     "acceptance_failed": "the acceptance check failed; retry once with acceptance.tail pasted into the brief, then move the unit to a stronger provider",
     "scope_violation": "it changed files outside allowedPaths, a forbidden path or a junk name; discard the worktree and narrow the brief",
     "environment": "a tool it needs is missing or blocked where it runs; fix the environment or route only this unit elsewhere, and keep the other units on alethe instead of moving everything to the lead",
-    "read_only_violation": "it wrote files while read-only; the runner reverted them and saved them in readonly-violation.patch",
+    "read_only_violation": "the checkout changed while read-only; evidence was saved and only isolated worktree changes were reverted",
 }
 # Paths an operator worker with allowedPaths may never change unless the plan names them literally.
 DEFAULT_FORBIDDEN_PATHS = (
@@ -4436,8 +4436,8 @@ def recent_provider_limits(policy_path: Path, now: Optional[dt.datetime] = None)
     return recent
 
 
-def revert_read_only_changes(root: Path, before: Dict[str, str], after: Dict[str, str], worker_dir: Path) -> List[str]:
-    """Undo what a read-only worker wrote to paths that were clean when it started; keep a copy first."""
+def keep_read_only_evidence(root: Path, before: Dict[str, str], after: Dict[str, str], worker_dir: Path) -> List[str]:
+    """Keep evidence for changed paths that started clean, without modifying the checkout."""
     changed = [path for path in changed_paths(before, after) if path not in before]
     if not changed:
         return []
@@ -4446,7 +4446,6 @@ def revert_read_only_changes(root: Path, before: Dict[str, str], after: Dict[str
     if tracked:
         patch = run_git(root, ["diff", "--binary", "HEAD", "--", *tracked])
         (worker_dir / "readonly-violation.patch").write_bytes(patch)
-        run_git(root, ["checkout", "HEAD", "--", *tracked])
     kept = worker_dir / "readonly-violation"
     for path in untracked:
         source = root / path
@@ -4454,7 +4453,20 @@ def revert_read_only_changes(root: Path, before: Dict[str, str], after: Dict[str
             target = kept / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
-            source.unlink()
+    return changed
+
+
+def revert_read_only_changes(root: Path, before: Dict[str, str], after: Dict[str, str], worker_dir: Path) -> List[str]:
+    """Keep evidence, then undo read-only writes in an isolated checkout."""
+    changed = keep_read_only_evidence(root, before, after, worker_dir)
+    tracked = [path for path in changed if not after.get(path, "").startswith("??")]
+    if tracked:
+        run_git(root, ["checkout", "HEAD", "--", *tracked])
+    for path in changed:
+        if after.get(path, "").startswith("??"):
+            source = root / path
+            if source.is_file() and not source.is_symlink():
+                source.unlink()
     return changed
 
 
@@ -4668,6 +4680,7 @@ def run_worker(
         "acceptance": None,
         "environmentIssue": None,
         "revertedFiles": None,
+        "readOnlyWrites": None,
     }
 
     def settle(**fields: Any) -> Dict[str, Any]:
@@ -4869,13 +4882,26 @@ def run_worker(
                 if worker["mode"] == "read-only":
                     violation = bool(touched)
                     if violation:
+                        writes = [path for path in changed_paths(before, after) if path not in before][:MAX_LISTED_PATHS]
+                        reverted = []
                         try:
-                            reverted = revert_read_only_changes(root, before, after, worker_dir)[:MAX_LISTED_PATHS]
+                            if worker["isolate"]:
+                                reverted = revert_read_only_changes(root, before, after, worker_dir)[:MAX_LISTED_PATHS]
+                                writes = reverted
+                            else:
+                                writes = keep_read_only_evidence(root, before, after, worker_dir)[:MAX_LISTED_PATHS]
                         except (OSError, PlanError) as revert_error:
-                            reverted, error = [], f"{error + '; ' if error else ''}could not revert read-only writes: {revert_error}"
+                            action = "revert read-only writes" if worker["isolate"] else "keep read-only evidence"
+                            error = f"{error + '; ' if error else ''}could not {action}: {revert_error}"
                         outcome["revertedFiles"] = reverted
+                        outcome["readOnlyWrites"] = writes
                         status, kind, reset_hint = "failed", "read_only_violation", None
-                        error = error or "wrote files while read-only: " + ", ".join(touched[:5])
+                        violation_error = (
+                            "wrote files while read-only: " + ", ".join(touched[:5]) if worker["isolate"] else
+                            "changed files while read-only in a shared checkout; left as they are (they may be yours): "
+                            + ", ".join(touched[:5]) + "; evidence in readonly-violation.patch"
+                        )
+                        error = f"{violation_error}; {error}" if error else violation_error
                 else:
                     diff_paths = []
                     if diff_path is not None:
@@ -6846,6 +6872,7 @@ def collect_run(run_dir: Path) -> Dict[str, Any]:
                 "touchedFiles": outcome.get("touchedFiles"),
                 "environmentIssue": outcome.get("environmentIssue"),
                 "revertedFiles": outcome.get("revertedFiles"),
+                "readOnlyWrites": outcome.get("readOnlyWrites"),
                 "dirtyBefore": outcome.get("dirtyBefore"),
                 "costCapUsd": number(outcome.get("costCapUsd")),
                 "diffError": outcome.get("diffError"),

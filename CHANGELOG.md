@@ -3,6 +3,12 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 33
+
+- A read-only worker no longer undoes changes in the shared checkout: edits made by the user or the
+  lead while it ran were reverted or deleted. The runner now keeps the evidence, lists the paths in
+  `readOnlyWrites`, and leaves the files as they are.
+
 ## 32.0.0
 
 - Stage 1: automatic quota refresh before waves, routing by lead family and headroom, and API

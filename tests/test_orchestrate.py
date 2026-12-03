@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -482,13 +483,17 @@ class GuardTest(Fixtures):
         self.assertTrue(outcomes["sneaky"]["readOnlyViolation"])
         self.assertEqual(outcomes["sneaky"]["touchedFiles"], ["new.txt"])
         self.assertEqual((outcomes["sneaky"]["status"], outcomes["sneaky"]["failureKind"]), ("failed", "read_only_violation"))
-        self.assertEqual(outcomes["sneaky"]["revertedFiles"], ["new.txt"])
-        self.assertFalse((repo / "new.txt").exists())
+        self.assertEqual(outcomes["sneaky"]["revertedFiles"], [])
+        self.assertEqual(outcomes["sneaky"]["readOnlyWrites"], ["new.txt"])
+        self.assertEqual((repo / "new.txt").read_text(encoding="utf-8"), "hello\nworld\n")
+        self.assertIn("left as they are (they may be yours): new.txt", outcomes["sneaky"]["error"])
         kept = run_dir / "workers" / "sneaky" / "readonly-violation" / "new.txt"
         self.assertEqual(kept.read_text(encoding="utf-8"), "hello\nworld\n")
         report = json.loads(self.call("report", repo / ".orchestration", "--format", "json")[1])
         flagged = {item["worker"]: item for item in report["followUps"]["attention"]}
         self.assertIn("changed the checkout while read-only (new.txt)", flagged["sneaky"]["reasons"][0])
+        reported = {item["id"]: item for item in report["runs"][0]["workers"]}
+        self.assertEqual(reported["sneaky"]["readOnlyWrites"], ["new.txt"])
 
     def test_handoff_status_and_denied_tools_reach_the_report(self):
         workers = [
@@ -1010,10 +1015,52 @@ class WindowsFieldReportTest(Fixtures):
         worker = self.worker("docs", "read-only", ["write", "README.md"], "text", repo)
         code, outcomes, _ = self.run_plan("tracked", [worker])
         self.assertEqual(code, 1)
-        self.assertEqual(outcomes[0]["revertedFiles"], ["README.md"])
-        self.assertEqual((repo / "README.md").read_text(encoding="utf-8"), "base\n")
+        self.assertEqual(outcomes[0]["revertedFiles"], [])
+        self.assertEqual(outcomes[0]["readOnlyWrites"], ["README.md"])
+        self.assertEqual((repo / "README.md").read_text(encoding="utf-8"), "hello\nworld\n")
         patch = (self.root / "run-tracked" / "workers" / "docs" / "readonly-violation.patch").read_text(encoding="utf-8")
         self.assertIn("+hello", patch)
+
+    def test_shared_read_only_does_not_undo_a_concurrent_lead_edit(self):
+        repo = self.make_repo()
+        worker = self.worker("review", "read-only", ["sleep", "1"], "text", repo)
+        started = threading.Event()
+        errors = []
+        real_popen = subprocess.Popen
+
+        def start_process(args, *positional, **kwargs):
+            process = real_popen(args, *positional, **kwargs)
+            if str(FAKE) in args:
+                started.set()
+            return process
+
+        def edit_as_lead():
+            try:
+                if not started.wait(10):
+                    raise RuntimeError("read-only worker did not start")
+                (repo / "lead.txt").write_text("lead's new file\n", encoding="utf-8")
+                (repo / "README.md").write_text("lead's tracked edit\n", encoding="utf-8")
+            except Exception as exc:
+                errors.append(exc)
+
+        lead = threading.Thread(target=edit_as_lead)
+        lead.start()
+        try:
+            with mock.patch.object(orchestrate.subprocess, "Popen", side_effect=start_process):
+                code, outcomes, err = self.run_plan("concurrent-lead", [worker])
+        finally:
+            lead.join(15)
+        self.assertFalse(lead.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(code, 1, err)
+        self.assertEqual((repo / "lead.txt").read_text(encoding="utf-8"), "lead's new file\n")
+        self.assertEqual((repo / "README.md").read_text(encoding="utf-8"), "lead's tracked edit\n")
+        self.assertEqual((outcomes[0]["status"], outcomes[0]["failureKind"]), ("failed", "read_only_violation"))
+        self.assertEqual(outcomes[0]["revertedFiles"], [])
+        self.assertEqual(outcomes[0]["readOnlyWrites"], ["README.md", "lead.txt"])
+        evidence = self.root / "run-concurrent-lead" / "workers" / "review"
+        self.assertIn("+lead's tracked edit", (evidence / "readonly-violation.patch").read_text(encoding="utf-8"))
+        self.assertEqual((evidence / "readonly-violation" / "lead.txt").read_text(encoding="utf-8"), "lead's new file\n")
 
     def test_state_reads_retry_while_windows_swaps_the_file(self):
         path = self.root / "state.json"
