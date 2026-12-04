@@ -121,6 +121,13 @@
             "cwd": { "type": "string", "minLength": 1 },
             "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 600 }
           }
+        },
+        "acceptanceRetries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3,
+          "default": 1,
+          "description": "Automatic fix turns for an isolated writer whose acceptance check fails (0 disables)."
         }
       },
       "allOf": [

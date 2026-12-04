@@ -400,6 +400,15 @@ environment, for up to `timeoutSeconds` (600 by default). Its output goes to `ac
 lack the interpreter (Codex reported "Python 3 unavailable"); then the worker cannot run its own
 tests, so the `acceptance` command is the only verification and must be set.
 
+By default (`acceptanceRetries: 1`, range `0` to `3`; `0` disables), when an isolated `write`
+worker fails `acceptance` (except `continued` handoff attempts, which clean-restart, and
+`freeProposal` units, which keep their own escalation), the runner moves its folder aside as
+`workers/<id>.attempt-<n>-<provider>-fix`, reuses the same worktree without resetting it, and runs
+one automatic fix turn on the same provider and model with the acceptance command and
+`acceptance.tail` in the brief. Each fix turn counts against `budget.maxCalls` and appends
+`{"from": provider, "to": provider, "reason": "acceptance failed; fix turn <k>", "fix": true, "at": ...}`
+to `failover` in `outcome.json` and `state.json` for the report.
+
 ```json
 {
   "id": "fixtures", "provider": "custom", "mode": "write", "isolate": true, "cwd": ".",

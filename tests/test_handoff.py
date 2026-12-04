@@ -39,6 +39,16 @@ class HandoffTest(unittest.TestCase):
         text = handoff.restart_brief("T", "FAILED (failures=1)")
         self.assertTrue(text.startswith("T")); self.assertIn("## Clean restart", text); self.assertIn("FAILED (failures=1)", text)
 
+    def test_fix_brief_contains_command_and_tail(self):
+        long_tail = "x" * 100 + "y" * handoff.MAX_MESSAGE_CHARS
+        text = handoff.fix_brief("Do the thing.", "php vendor/bin/pint --test", long_tail)
+        self.assertTrue(text.startswith("Do the thing."))
+        self.assertIn("## Acceptance check failed", text)
+        self.assertIn("Your previous changes are still in this checkout.", text)
+        self.assertIn("`php vendor/bin/pint --test`", text)
+        self.assertIn("```\n" + "y" * handoff.MAX_MESSAGE_CHARS + "\n```", text)
+        self.assertNotIn("xy", text)  # the head of the tail was cut
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -353,7 +353,7 @@ class QuotaFailoverTest(Base):
         self.assertEqual(worker["provider"], "agy")
         self.assertEqual(worker["routingNote"], "agy quota unknown; no provider has fresh headroom")
 
-    def run_handoff_fixture(self, behavior="continue", isolate=True, quota_low=False):
+    def run_handoff_fixture(self, behavior="continue", isolate=True, quota_low=False, **worker):
         self.set_policy(order=("codex", "claude"))
         repo = self.root / "repo"
         repo.mkdir()
@@ -394,7 +394,8 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "STATUS: DON
 ''', encoding="utf-8")
         path = self.plan("handoff-plan", mode="write", isolate=isolate, cwd=str(repo), task="Finish the fixture.",
                          acceptance={"command": sys.executable, "args": ["-c",
-                             "from pathlib import Path; assert Path('a.txt').exists() and Path('b.txt').exists()"]})
+                             "from pathlib import Path; assert Path('a.txt').exists() and Path('b.txt').exists()"]},
+                         **worker)
         workers = self.root / "handoff-run" / "workers"
 
         def invocation(worker, cwd, worker_dir, *args):
@@ -438,7 +439,7 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "STATUS: DON
         self.assertIn("## Clean restart", prompt)
 
     def test_restart_happens_only_once(self):
-        _, _, outcome, workers, _ = self.run_handoff_fixture("always_bad")
+        _, _, outcome, workers, _ = self.run_handoff_fixture("always_bad", acceptanceRetries=0)
         self.assertEqual((outcome["status"], outcome["failureKind"]), ("failed", "acceptance_failed"))
         self.assertEqual(sum(bool(step.get("restarted")) for step in outcome["failover"]), 1)
         self.assertTrue((workers / "unit.attempt-2-claude-continued" / "outcome.json").is_file())

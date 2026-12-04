@@ -72,3 +72,13 @@ def restart_brief(task: str, acceptance_tail: str) -> str:
         "A continued attempt failed its acceptance check, so this checkout was reset to the unit's starting commit. Start the unit over from the task above. Acceptance output:",
         "```\n" + acceptance_tail + "\n```",
     ))
+
+
+def fix_brief(task: str, command: str, tail: str) -> str:
+    return "\n\n".join((
+        task,
+        "## Acceptance check failed",
+        "Your previous changes are still in this checkout. The runner ran the acceptance command and it failed. Fix the cause shown below without weakening tests, checks or lint rules, and keep the scope of the original task.",
+        f"`{command}`",
+        "```\n" + (tail or "")[-MAX_MESSAGE_CHARS:] + "\n```",
+    ))

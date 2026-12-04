@@ -2760,6 +2760,7 @@ def validate_plan(
             "allowedPaths",
             "forbiddenPaths",
             "acceptance",
+            "acceptanceRetries",
             "requires",
             "allowCommands",
             "role",
@@ -2808,6 +2809,13 @@ def validate_plan(
             raise PlanError(f"worker {worker_id} seedPaths requires isolate")
         path_guard = validate_path_guard(item, worker_id, mode, isolate)
         acceptance = validate_acceptance(item.get("acceptance"), worker_id, mode)
+        acceptance_retries = item.get("acceptanceRetries", 1)
+        if (
+            not isinstance(acceptance_retries, int)
+            or isinstance(acceptance_retries, bool)
+            or not 0 <= acceptance_retries <= 3
+        ):
+            raise PlanError(f"worker {worker_id} acceptanceRetries must be between 0 and 3")
         requires = item.get("requires", [])
         if not isinstance(requires, list) or not all(
                 isinstance(tool, str) and SAFE_NAME_PATTERN.fullmatch(tool) and not tool.startswith("-") for tool in requires):
@@ -2876,6 +2884,7 @@ def validate_plan(
             "idleTimeoutSeconds": idle_timeout,
             "pathGuard": path_guard,
             "acceptance": acceptance,
+            "acceptanceRetries": acceptance_retries,
             "requires": requires,
             "allowCommands": allow_commands,
             "allowCommandsExplicit": allow_explicit,
@@ -4542,6 +4551,7 @@ def run_worker_with_failover(
     restarted = False
     handoff_error: Optional[str] = None
     attempt = 0
+    fix_turns = 0
     while True:
         outcome = run_worker(worker, run_id if not attempt else f"{run_id}-r{attempt}", run_dir, state,
                              help_cache, help_lock, registry, tracker, checkouts)
@@ -4611,6 +4621,53 @@ def run_worker_with_failover(
                                    "reason": "continued attempt failed acceptance; clean restart",
                                    "restarted": True, "at": now_iso()}]
             worker = {**restart, "failover": attempts}
+            continue
+        if (
+            outcome.get("failureKind") == "acceptance_failed"
+            and worker.get("mode") == "write"
+            and worker.get("isolate")
+            and worker.get("acceptance")
+            and not worker.get("freeProposal")
+            and not worker.get("continued")
+            and fix_turns < worker.get("acceptanceRetries", 1)
+        ):
+            wt = Path(outcome["worktree"]) if outcome.get("worktree") else None
+            if wt is None or not wt.is_dir():
+                break
+            with tracker.lock:
+                budget_refusal = tracker.refusal()
+            if budget_refusal is not None:
+                break
+            attempt += 1
+            fix_turns += 1
+            worker_dir = run_dir / "workers" / worker["id"]
+            keep = run_dir / "workers" / f"{worker['id']}.attempt-{attempt}-{worker['provider']}-fix"
+            try:
+                os.replace(worker_dir, keep)
+            except OSError:
+                break
+            acc = outcome.get("acceptance") or {}
+            acc_cmd = command_line(
+                acc.get("command") or [worker["acceptance"]["command"], *worker["acceptance"]["args"]]
+            )
+            acc_tail = acc.get("tail", "")
+            reason = f"acceptance failed; fix turn {fix_turns}"
+            attempts = [
+                *attempts,
+                {
+                    "from": worker["provider"],
+                    "to": worker["provider"],
+                    "reason": reason,
+                    "fix": True,
+                    "at": now_iso(),
+                },
+            ]
+            worker = {
+                **worker,
+                "reuseWorktree": str(wt),
+                "task": handoff.fix_brief(original_task, acc_cmd, acc_tail),
+                "failover": attempts,
+            }
             continue
         if outcome.get("failureKind") not in (*QUOTA_FAILURES, "model_unavailable"):
             break
