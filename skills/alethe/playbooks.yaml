@@ -27,11 +27,11 @@ tiers:
   cheap:
     claude: { model: haiku, effort: low }
     codex: { effort: low }
-    agy: { model: gemini-3.8-flash-low }
+    agy: { model: gemini-4-hydrogen-low }
   standard:
     claude: { model: sonnet, effort: medium }
     codex: { effort: medium }
-    agy: { model: gemini-3.8-flash-high }
+    agy: { model: gemini-4-hydrogen-medium }
   strong:
     claude: { model: opus, effort: high }
     codex: { effort: high }
@@ -81,7 +81,7 @@ profiles:
       standard:
         claude: { model: haiku, effort: medium }
         codex: { effort: low }
-        agy: { model: gemini-3.8-flash-medium }
+        agy: { model: gemini-4-hydrogen-low }
       strong:
         claude: { model: sonnet, effort: high }
         codex: { effort: medium }
@@ -94,7 +94,7 @@ profiles:
       cheap:
         claude: { model: sonnet, effort: low }
         codex: { effort: medium }
-        agy: { model: gemini-3.8-flash-high }
+        agy: { model: gemini-4-hydrogen-medium }
       standard:
         claude: { model: opus, effort: medium }
         codex: { effort: high }

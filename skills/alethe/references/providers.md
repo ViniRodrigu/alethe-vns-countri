@@ -116,11 +116,13 @@ the account's models without a model turn, and saves the list as `agy-models.jso
 policy. `models` then marks each agy model `available`, with its `displayName` and `quotaGroup`.
 Never use `agy --print=/models`: it is not a command and runs a paid model turn.
 
-Gemini slugs carry the thinking level (`gemini-4-hydrogen-high`, `gemini-3.8-flash-low`), so
+Gemini slugs carry the thinking level (`gemini-4-hydrogen-high`, `gemini-4-hydrogen-low`), so
 pick the level through the slug; `--effort` is a separate knob. The bundled tiers map cheap to
-`gemini-3.8-flash-low`, standard to `gemini-3.8-flash-high` and strong to
+`gemini-4-hydrogen-low`, standard to `gemini-4-hydrogen-medium` and strong to
 `gemini-4-hydrogen-high`. A user playbooks copy replaces the bundled file, so add the `agy:` tier
-rows to it by hand. A dry run warns when a plan names an agy model missing from the last list.
+rows to it by hand. Alethe refreshes the agy list daily and swaps a removed slug for the closest
+listed one, while a dry run still warns when a plan names an agy model missing from the last list
+with no replacement.
 Gemini and Gemma models count against the Gemini quota windows; every other family, such as
 Claude or gpt-oss, counts against the third-party `3p` windows. Agy's JSON `thinking_tokens`
 are reported as output, and `cache_read_tokens` as cache reads.

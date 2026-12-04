@@ -253,6 +253,7 @@ FAILURE_HINTS = {
     "budget": "a budget stopped it; raise the budget or drop the unit",
     "budget_exceeded": "its own cost cap stopped it; raise maxReportedCostUsd or narrow the task",
     "invalid_output": "its output did not parse; check stderr.log and the CLI version",
+    "model_unavailable": "the provider rejected that model; refresh the model list or move the unit to another provider",
     "acceptance_failed": "the acceptance check failed; retry once with acceptance.tail pasted into the brief, then move the unit to a stronger provider",
     "scope_violation": "it changed files outside allowedPaths, a forbidden path or a junk name; discard the worktree and narrow the brief",
     "environment": "a tool it needs is missing or blocked where it runs; fix the environment or route only this unit elsewhere, and keep the other units on alethe instead of moving everything to the lead",
@@ -288,6 +289,15 @@ FAILURE_PATTERNS = (
     ("invalid_output", re.compile(r"\bFreeLLMAPI returned an invalid, incomplete or oversized proposal\b")),
     ("environment", ENVIRONMENT_PROBLEM),
     ("permission_denied", re.compile(r"permission denied|denied actions?", re.IGNORECASE)),
+    (
+        "model_unavailable",
+        re.compile(
+            # Provider CLI wording only: an app error such as "model User not found" must not match.
+            r"invalid model selection|not recognized as a known model|\bunknown model\b|model_not_found"
+            r"|the model [`'\"]?[\w.:/-]+[`'\"]? does not exist",
+            re.IGNORECASE,
+        ),
+    ),
     ("rate_limited", re.compile(r"\b429\b|rate.?limit|usage limit|quota|too many requests|hit your (?:\w+ )?limit", re.I)),
     (
         "auth_required",
@@ -1167,6 +1177,8 @@ AGY_QUOTA_WINDOWS = {
 # (Claude, gpt-oss and any newcomer) against the third-party "3p" windows.
 AGY_FIRST_PARTY_PREFIXES = ("gemini", "gemma")
 AGY_MODELS_FILE = "agy-models.json"
+AGY_MODELS_MAX_AGE_HOURS = 24
+AGY_THINKING_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
 AGY_MODEL_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._:/-]{0,127})(?:\t+|\s{2,})(.*)$")
 TOKEN_PARTS = ("inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens")
 USAGE_LOCK = threading.Lock()
@@ -1424,6 +1436,14 @@ def refresh_usage(policy_path: Path, max_age_min: float = 15) -> Dict[str, str]:
     if os.environ.get("ALETHE_NO_REFRESH") == "1":
         return {}
     installed = available_builtin_providers()
+    if "agy" in installed:
+        try:
+            cached = cached_agy_models(policy_path)
+            observed = timestamp(cached.get("observedAt")) if cached else None
+            if observed is None or dt.datetime.now(dt.timezone.utc) - observed >= dt.timedelta(hours=AGY_MODELS_MAX_AGE_HOURS):
+                refresh_agy_models(policy_path)
+        except Exception:
+            pass
     probes = {
         "codex": lambda: save_usage(policy_path, codex_quota()),
         "claude": lambda: probe_claude_quota(policy_path),
@@ -1595,6 +1615,23 @@ def cached_agy_models(policy_path: Path) -> Optional[Dict[str, Any]]:
         return None
     models = [entry for entry in data["models"] if isinstance(entry, dict) and isinstance(entry.get("id"), str)]
     return {**data, "models": models}
+
+
+def closest_agy_model(model: str, listed: Sequence[str]) -> Optional[str]:
+    if not listed:
+        return None
+    if model in listed:
+        return model
+    suffix = next((s for s in AGY_THINKING_SUFFIXES if model.endswith(s)), None)
+    family = model.split("-", 1)[0] + "-" if "-" in model else ""
+    if suffix is not None:
+        idx = AGY_THINKING_SUFFIXES.index(suffix)
+        for candidate_suffix in AGY_THINKING_SUFFIXES[idx:]:
+            matches = [item for item in listed if item.endswith(candidate_suffix)]
+            if matches:
+                same_family = [item for item in matches if family and item.startswith(family)]
+                return same_family[0] if same_family else matches[0]
+    return listed[0]
 
 
 def refresh_agy_models(policy_path: Path) -> Optional[Dict[str, Any]]:
@@ -2096,7 +2133,8 @@ def validate_model_tiers(raw: Any, label: str) -> Dict[str, Any]:
 
 
 def resolve_model_tier(
-    worker: Dict[str, Any], policy: Dict[str, Any], settings: Dict[str, Any]
+    worker: Dict[str, Any], policy: Dict[str, Any], settings: Dict[str, Any],
+    policy_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     tier = worker["tier"]
     provider = worker["provider"]
@@ -2105,9 +2143,19 @@ def resolve_model_tier(
         **policy["modelTiers"].get(tier, {}).get(provider, {}),
         **{key: worker[key] for key in ("model", "effort") if worker[key]},
     }
+    model = spec.get("model")
     parts = ", ".join(f"{key} {value}" for key, value in spec.items())
     note = f"tier {tier} on {provider}: {parts}" if parts else f"tier {tier}: no model configured for {provider}"
-    return {**worker, "model": spec.get("model"), "effort": spec.get("effort"), "modelNote": note}
+    if provider == "agy" and model:
+        agy = cached_agy_models(policy_path or default_policy_path())
+        if agy is not None:
+            listed = [entry["id"] for entry in agy["models"]]
+            if model not in listed:
+                replacement = closest_agy_model(model, listed)
+                if replacement is not None:
+                    note = f"agy model {model} is not available; using {replacement} (run models --refresh-agy to update)"
+                    model = replacement
+    return {**worker, "model": model, "effort": spec.get("effort"), "modelNote": note}
 
 
 def validate_trust(raw: Any) -> Dict[str, Any]:
@@ -2890,7 +2938,7 @@ def validate_plan(
         worker = normalized_workers[0]
         if "tier" not in workers[0] and not worker["model"] and not worker["effort"]:
             normalized_workers = [{**worker, "tier": "cheap"}]
-    normalized_workers = [resolve_model_tier(worker, policy, settings) for worker in normalized_workers]
+    normalized_workers = [resolve_model_tier(worker, policy, settings, policy_path) for worker in normalized_workers]
 
     return {
         "version": PLAN_VERSION,
@@ -4097,7 +4145,9 @@ def run_acceptance(acceptance: Dict[str, Any], cwd: Path, worker_dir: Path) -> D
         "exitCode": None, "timedOut": False, "durationSeconds": 0.0, "logPath": str(log_path), "tail": "", "error": None,
     }
     started = time.monotonic()
-    environment = {key: value for key, value in os.environ.items() if key not in ("CLAUDECODE", WORKER_ENV_FLAG)}
+    environment = {key: value for key, value in os.environ.items() if key != "CLAUDECODE" and key != WORKER_ENV_FLAG}
+    environment.setdefault("PYTHONUTF8", "1")
+    environment.setdefault("PYTHONIOENCODING", "utf-8")
     try:
         launch = [*launch_command(resolve_executable(acceptance["command"])), *acceptance["args"]]
         with log_path.open("wb") as log_file:
@@ -4562,7 +4612,7 @@ def run_worker_with_failover(
                                    "restarted": True, "at": now_iso()}]
             worker = {**restart, "failover": attempts}
             continue
-        if outcome.get("failureKind") not in QUOTA_FAILURES:
+        if outcome.get("failureKind") not in (*QUOTA_FAILURES, "model_unavailable"):
             break
         tried.append(worker["provider"])
         try:
@@ -4582,8 +4632,12 @@ def run_worker_with_failover(
             os.replace(worker_dir, keep)
         except OSError:
             break
-        reason = f"{worker['provider']} stopped on its usage limit" if outcome["failureKind"] == "rate_limited" else (
-            f"{worker['provider']} reached quota.stopAt before it started")
+        if outcome["failureKind"] == "rate_limited":
+            reason = f"{worker['provider']} stopped on its usage limit"
+        elif outcome["failureKind"] == "model_unavailable":
+            reason = f"model unavailable on {worker['provider']}"
+        else:
+            reason = f"{worker['provider']} reached quota.stopAt before it started"
         next_worker = {**moved_worker(worker, target, reason, policy, settings),
                        "task": original_task, "continued": False}
         next_worker.pop("reuseWorktree", None)
