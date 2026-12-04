@@ -3,6 +3,19 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 34
+
+- Antigravity models stay valid: the bundled tiers use `gemini-4-hydrogen-low|medium|high`, alethe
+  refreshes the `agy models` list once a day, and a slug the CLI no longer lists is swapped for the
+  closest listed one with the same thinking level (the plan shows a note).
+- A model the provider CLI rejects (`model_unavailable`) moves the unit to the next provider when
+  `providerSwitch` is automatic, instead of stopping it.
+- Acceptance commands run with `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8`, so helpers that print
+  non-ASCII text no longer fail on Windows code pages.
+- A write unit whose acceptance fails gets an automatic fix turn (`acceptanceRetries`, 0-3,
+  default 1): same worktree, same provider, with the acceptance command and output in the brief.
+  It counts against the run budget and shows in the report as a `fix` entry.
+
 ## 33
 
 - A read-only worker no longer undoes changes in the shared checkout: edits made by the user or the
