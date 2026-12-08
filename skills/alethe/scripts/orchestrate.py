@@ -209,6 +209,7 @@ MODEL_TIERS = ("cheap", "standard", "strong")
 STRONG_ROLES = {"reviewer", "fixer"}
 MODEL_TIER_KEYS = ("cheap", "strong")
 COST_REPORTING_PROVIDERS = ("claude",)
+PINNED_HINT_POINTS = 20
 ARGUMENT_PROMPT_LIMIT = 30000 if os.name == "nt" else 100000
 WORKER_ENV_FLAG = "ALETHE_ORCHESTRATE_WORKER"
 GIT_TIMEOUT_SECONDS = 300
@@ -269,6 +270,8 @@ DEFAULT_FORBIDDEN_PATHS = (
 DEFAULT_FROZEN_PATHS = ("database/migrations/**", "migrations/**")
 ACCEPTANCE_TAIL_CHARS = 4000
 DEFAULT_ACCEPTANCE_TIMEOUT = 600
+DEFAULT_PREPARE_TIMEOUT = 300
+MAX_PREPARE_COMMANDS = 3
 # A tool the unit needs is missing or unreachable where the worker runs (often a provider sandbox).
 ENVIRONMENT_PROBLEM = re.compile(
     r"is not recognized as an internal or external command|n[aã]o [eé] reconhecido como um comando"
@@ -279,9 +282,16 @@ ENVIRONMENT_PROBLEM = re.compile(
 PROVIDER_LIMITS_FILE = "provider-limits.json"
 AGY_COMMAND_REQUEST = re.compile(
     r"\b(?:run|execute|rode|rodar|execut[ae]r?)\b[^.\n]{0,60}\b(?:tests?|testes?|commands?|comandos?|scripts?|checks?|lint)\b"
-    r"|\b(?:php artisan|composer|npm|pnpm|yarn|pytest|phpunit|pest|vendor/bin/|cargo|go test)\b",
+    r"|\b(?:php artisan|composer|npm|pnpm|yarn|pytest|phpunit|pest|vendor/bin/|cargo|go test|git diff|git log)\b",
     re.IGNORECASE,
 )
+# git diff/log requests that a worker with reviewDiff no longer needs a shell for.
+REVIEW_DIFF_REQUEST = re.compile(
+    r"(?:\b(?:run|execute|rode|rodar|execut[ae]r?)\s+(?:(?:the|o)\s+)?(?:(?:command|comando)\s+)?)?"
+    r"`?\bgit (?:diff|log)\b(?:\s+(?:command|comando)\b)?",
+    re.IGNORECASE,
+)
+REVIEW_DIFF_MAX_CHARS = 150000
 PROVIDER_LIMIT_DAYS = 7
 ERROR_LINE = re.compile(r"\berror\b|\bfailed\b|denied|forbidden|exception|\b4\d\d\b|\b5\d\d\b", re.IGNORECASE)
 FAILURE_PATTERNS = (
@@ -1617,6 +1627,27 @@ def cached_agy_models(policy_path: Path) -> Optional[Dict[str, Any]]:
     return {**data, "models": models}
 
 
+def unused_agy_models(policy_path: Path) -> List[str]:
+    """Listed Antigravity models that no tier or profile override in the playbooks names."""
+    try:
+        if "agy" not in available_builtin_providers():
+            return []
+        cached = cached_agy_models(policy_path)
+        if cached is None:
+            return []
+        _, data = loaded_playbooks(policy_path)
+        layers = [data, *data.get("profiles", {}).values()]
+        used = {providers.get("agy", {}).get("model")
+                for layer in layers for providers in layer.get("tiers", {}).values()}
+        return [entry["id"] for entry in cached["models"] if entry["id"] not in used]
+    except (OSError, PlanError, ValueError):
+        return []
+
+
+def unused_agy_line(models: Sequence[str]) -> str:
+    return f"Antigravity lists models no tier uses: {', '.join(models)}; edit tiers in the playbooks file to use them"
+
+
 def closest_agy_model(model: str, listed: Sequence[str]) -> Optional[str]:
     if not listed:
         return None
@@ -1732,6 +1763,14 @@ def quota_forecast(workers: Sequence[Dict[str, Any]], policy_path: Path, usage: 
                                 f"{usage['stopAt']:g}% stop line before the {local_clock(window['resetsAt'])} reset; ask the user first")
         forecast[provider] = entry
     return forecast, warnings
+
+
+def advisory_usage(policy_path: Path) -> Optional[Dict[str, Any]]:
+    """The cached quota reading for optional hints, or None when it cannot be read."""
+    try:
+        return usage_payload(policy_path, refresh=False)
+    except (OSError, PlanError, ValueError):
+        return None
 
 
 def usage_summary(payload: Dict[str, Any]) -> List[str]:
@@ -2251,12 +2290,10 @@ def available_builtin_providers() -> List[str]:
     ]
 
 
-def choose_provider(
-    requested: str, worker: Dict[str, Any], policy: Dict[str, Any],
-    usage: Optional[dict] = None, lead: Optional[str] = None,
-) -> str:
-    if requested == "custom":
-        return requested
+def routing_candidates(
+    worker: Dict[str, Any], policy: Dict[str, Any], usage: Optional[dict] = None,
+) -> List[str]:
+    """Providers the router may pick for this worker, role providers first."""
     available = available_builtin_providers()
     conserved = set(policy["conserveProviders"])
     monthly = set((usage or {}).get("monthlyBlocked", []))
@@ -2269,12 +2306,23 @@ def choose_provider(
         and provider not in monthly
         and (not read_only or PROVIDER_CAPABILITIES[provider]["readOnly"])
     ]
+    role_order = [provider for provider in worker.get("roleProviders") or [] if provider in candidates]
+    return [*role_order, *(provider for provider in candidates if provider not in role_order)]
+
+
+def choose_provider(
+    requested: str, worker: Dict[str, Any], policy: Dict[str, Any],
+    usage: Optional[dict] = None, lead: Optional[str] = None,
+) -> str:
+    if requested == "custom":
+        return requested
+    conserved = set(policy["conserveProviders"])
+    read_only = worker.get("mode") == "read-only"
+    candidates = routing_candidates(worker, policy, usage)
     if worker.get("resume") and requested == "auto":
         raise PlanError(
             f"worker {worker['id']} must name the provider that owns its resumed session"
         )
-    role_order = [provider for provider in worker.get("roleProviders") or [] if provider in candidates]
-    candidates = [*role_order, *(provider for provider in candidates if provider not in role_order)]
     if requested == "auto":
         if worker.get("model") or worker.get("effort"):
             raise PlanError(f"worker {worker['id']} cannot combine provider auto with model or effort")
@@ -2506,17 +2554,7 @@ def merged_allow_commands(worker: Dict[str, Any], cwd: Path) -> List[str]:
     return list(dict.fromkeys(commands))
 
 
-def validate_acceptance(raw: Any, worker_id: str, mode: str) -> Optional[Dict[str, Any]]:
-    if raw is None:
-        return None
-    label = f"worker {worker_id}.acceptance"
-    if not isinstance(raw, dict):
-        raise PlanError(f"{label} must be an object with command and args")
-    unknown = set(raw) - {"command", "args", "cwd", "timeoutSeconds"}
-    if unknown:
-        raise PlanError(f"{label} has unknown fields: {', '.join(sorted(unknown))}")
-    if mode != "write":
-        raise PlanError(f"{label} needs mode write; a read-only worker leaves nothing to verify")
+def validate_command(raw: Dict[str, Any], label: str) -> Tuple[str, List[str]]:
     command = require_string(raw.get("command"), f"{label}.command")
     args = raw.get("args", [])
     if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
@@ -2528,13 +2566,122 @@ def validate_acceptance(raw: Any, worker_id: str, mode: str) -> Optional[Dict[st
                 f"{label}: cmd.exe would treat {unsafe[0]!r} as shell syntax (| & < > ^ % ! or quotes); "
                 "call the real program instead, e.g. php with [\"artisan\", \"test\", \"--filter\", \"A|B\"]"
             )
+    return command, args
+
+
+def validate_prepare(raw: Any, label: str) -> List[Dict[str, Any]]:
+    if not isinstance(raw, list) or len(raw) > MAX_PREPARE_COMMANDS:
+        raise PlanError(f"{label} must be an array of at most {MAX_PREPARE_COMMANDS} commands")
+    steps = []
+    for index, item in enumerate(raw):
+        entry = f"{label}[{index}]"
+        if not isinstance(item, dict):
+            raise PlanError(f"{entry} must be an object with command and args")
+        unknown = set(item) - {"command", "args", "timeoutSeconds"}
+        if unknown:
+            raise PlanError(f"{entry} has unknown fields: {', '.join(sorted(unknown))}")
+        command, args = validate_command(item, entry)
+        timeout = item.get("timeoutSeconds", DEFAULT_PREPARE_TIMEOUT)
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 3600:
+            raise PlanError(f"{entry}.timeoutSeconds must be between 1 and 3600")
+        steps.append({"command": command, "args": args, "timeoutSeconds": timeout})
+    return steps
+
+
+def validate_acceptance(raw: Any, worker_id: str, mode: str) -> Optional[Dict[str, Any]]:
+    if raw is None:
+        return None
+    label = f"worker {worker_id}.acceptance"
+    if not isinstance(raw, dict):
+        raise PlanError(f"{label} must be an object with command and args")
+    unknown = set(raw) - {"command", "args", "cwd", "timeoutSeconds", "prepare"}
+    if unknown:
+        raise PlanError(f"{label} has unknown fields: {', '.join(sorted(unknown))}")
+    if mode != "write":
+        raise PlanError(f"{label} needs mode write; a read-only worker leaves nothing to verify")
+    command, args = validate_command(raw, label)
     cwd = raw.get("cwd")
     if cwd is not None:
         cwd = validate_relative_path(cwd, f"{label}.cwd")
     timeout = raw.get("timeoutSeconds", DEFAULT_ACCEPTANCE_TIMEOUT)
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 86400:
         raise PlanError(f"{label}.timeoutSeconds must be between 1 and 86400")
-    return {"command": command, "args": args, "cwd": cwd, "timeoutSeconds": timeout}
+    acceptance = {"command": command, "args": args, "cwd": cwd, "timeoutSeconds": timeout}
+    prepare = validate_prepare(raw.get("prepare", []), f"{label}.prepare")
+    if prepare:
+        acceptance["prepare"] = prepare
+    return acceptance
+
+
+def validate_review_diff(raw: Any, worker_id: str, mode: str) -> Optional[Dict[str, Any]]:
+    if raw is None:
+        return None
+    label = f"worker {worker_id}.reviewDiff"
+    if mode != "read-only":
+        raise PlanError(f"worker {worker_id} reviewDiff needs mode read-only")
+    if not isinstance(raw, dict):
+        raise PlanError(f"{label} must be an object with base and optional paths")
+    unknown = set(raw) - {"base", "paths"}
+    if unknown:
+        raise PlanError(f"{label} has unknown fields: {', '.join(sorted(unknown))}")
+    base = raw.get("base")
+    if not isinstance(base, str) or not base or base.startswith("-") or re.search(r"[\s\x00]", base):
+        raise PlanError(f"{label}.base must be a git ref without spaces that does not start with -")
+    paths = raw.get("paths", [])
+    if not isinstance(paths, list):
+        raise PlanError(f"{label}.paths must be an array")
+    return {"base": base, "paths": [validate_relative_path(value, f"{label}.paths") for value in paths]}
+
+
+def argument_length(text: str) -> int:
+    """The room a prompt takes as one process argument: quoted characters on Windows, bytes elsewhere."""
+    if os.name == "nt":
+        return len(subprocess.list2cmdline([text]))
+    return len(text.encode("utf-8"))
+
+
+def review_diff_task(worker: Dict[str, Any], cwd: Path, worker_dir: Path) -> str:
+    """The worker's task with the diff it reviews attached, so that it needs no shell to read it."""
+    base, paths = worker["reviewDiff"]["base"], worker["reviewDiff"]["paths"]
+    options = ["--no-color", "--no-ext-diff", "--no-textconv", base, "--", *paths]
+    try:
+        raw = run_git(cwd, ["diff", *options])
+        stat = run_git(cwd, ["diff", "--stat", *options]).decode("utf-8", errors="replace")
+    except PlanError as error:
+        raise PlanError(f"reviewDiff cannot diff against base {base!r}: {error}") from error
+    full_path = worker_dir / "review.diff"
+    full_path.write_bytes(raw)
+    diff = raw.decode("utf-8", errors="replace")
+    fence = "`" * max([3, *(len(run) + 1 for run in re.findall(r"`+", stat + diff))])
+
+    def block(language: str, text: str) -> str:
+        separator = "" if not text or text.endswith("\n") else "\n"
+        return f"{fence}{language}\n{text}{separator}{fence}"
+
+    def assemble(stat_text: str, diff_text: str, note: str) -> str:
+        section = (f"## Diff under review\n\nBase: {base}. The runner computed this diff for you; "
+                   f"you do not need a shell to read it.\n\n{block('', stat_text)}\n\n{block('diff', diff_text)}\n")
+        return f"{worker['task'].rstrip()}\n\n{section}" + (f"\n{note}\n" if note else "")
+
+    def truncated(length: int) -> str:
+        return f"Diff truncated at {length} characters; ask the lead for the rest by path."
+
+    cap = REVIEW_DIFF_MAX_CHARS
+    task = assemble(stat, diff[:cap], truncated(cap) if len(diff) > cap else "")
+    as_argument = worker["provider"] in ("agy", "kimi") or (
+        worker["provider"] == "custom" and worker.get("promptTransport") == "argument")
+    if not as_argument or argument_length(task) <= ARGUMENT_PROMPT_LIMIT:
+        return task
+    cap = min(cap, len(diff))
+    while True:
+        task = assemble(stat, diff[:cap], f"{truncated(cap)} The full diff is in the file {full_path}")
+        excess = argument_length(task) - ARGUMENT_PROMPT_LIMIT
+        if excess <= 0 or not (cap or stat):
+            return task
+        if cap:
+            cap = max(0, cap - excess)
+        else:
+            stat = stat[:max(0, len(stat) - excess)]
 
 
 def validate_relative_path(value: Any, label: str) -> str:
@@ -2764,6 +2911,7 @@ def validate_plan(
             "requires",
             "allowCommands",
             "role",
+            "reviewDiff",
         }
         if unknown:
             raise PlanError(
@@ -2809,6 +2957,7 @@ def validate_plan(
             raise PlanError(f"worker {worker_id} seedPaths requires isolate")
         path_guard = validate_path_guard(item, worker_id, mode, isolate)
         acceptance = validate_acceptance(item.get("acceptance"), worker_id, mode)
+        review_diff = validate_review_diff(item.get("reviewDiff"), worker_id, mode)
         acceptance_retries = item.get("acceptanceRetries", 1)
         if (
             not isinstance(acceptance_retries, int)
@@ -2885,6 +3034,7 @@ def validate_plan(
             "pathGuard": path_guard,
             "acceptance": acceptance,
             "acceptanceRetries": acceptance_retries,
+            "reviewDiff": review_diff,
             "requires": requires,
             "allowCommands": allow_commands,
             "allowCommandsExplicit": allow_explicit,
@@ -3133,20 +3283,42 @@ def safe_destination(root: Path, target: Path) -> Path:
     return target.resolve()
 
 
+def git_common_dir(cwd: Path) -> Path:
+    return (cwd / run_git(cwd, ["rev-parse", "--git-common-dir"]).decode("utf-8").strip()).resolve()
+
+
+def worktree_home(checkout: Path) -> Path:
+    """The checkout that should hold new worktrees, so that paths never nest inside alethe worktrees."""
+    root = checkout
+    while root.parent.name == "worktrees" and root.parent.parent.name == ".alethe":
+        root = root.parent.parent.parent
+    if root == checkout:
+        return checkout
+    try:
+        top = Path(run_git(root, ["rev-parse", "--show-toplevel"]).decode("utf-8").strip()).resolve()
+        if top == root and git_common_dir(root) == git_common_dir(checkout):
+            return root
+    except PlanError:
+        pass
+    return checkout
+
+
 def prepare_worktree(worker: Dict[str, Any], run_id: str) -> Path:
     origin = Path(worker["cwd"])
-    root = Path(run_git(origin, ["rev-parse", "--show-toplevel"]).decode().strip()).resolve()
+    checkout = Path(run_git(origin, ["rev-parse", "--show-toplevel"]).decode().strip()).resolve()
+    root = worktree_home(checkout)
     target = root / ".alethe" / "worktrees" / f"skill-{run_id}-{worker['id']}"
     safe_destination(root, target)
     if target.exists():
         raise PlanError(f"worktree target already exists: {target}")
+    head = run_git(origin, ["rev-parse", "HEAD"]).decode().strip()
     exclude_worktrees(root)
     target.parent.mkdir(parents=True, exist_ok=True)
     safe_destination(root, target)
-    run_git(root, ["worktree", "add", "--detach", str(target), "HEAD"])
+    run_git(root, ["worktree", "add", "--detach", str(target), head])
 
     try:
-        seed_worktree(root, target, worker["seedPaths"])
+        seed_worktree(checkout, target, worker["seedPaths"], root)
     except Exception as error:
         raise WorktreeSeedError(target, str(error)) from error
     return target
@@ -3158,8 +3330,10 @@ class WorktreeSeedError(PlanError):
         self.worktree = worktree
 
 
-def seed_worktree(root: Path, target: Path, seed_paths: Sequence[str]) -> None:
-    safe_destination(root, target)
+def seed_worktree(root: Path, target: Path, seed_paths: Sequence[str], home: Optional[Path] = None) -> None:
+    """Copy uncommitted seed paths from the root checkout; home is the checkout that holds the target."""
+    home = home or root
+    safe_destination(home, target)
     if not seed_paths:
         return
     for relative in seed_paths:
@@ -3168,7 +3342,7 @@ def seed_worktree(root: Path, target: Path, seed_paths: Sequence[str]) -> None:
         if not is_inside(source, root):
             raise PlanError(f"seed path escapes the repository: {relative}")
         reject_seed_symlinks(source)
-        safe_destination(root, target / relative)
+        safe_destination(home, target / relative)
         reject_seed_symlinks(target / relative)
     patch = run_git(root, ["diff", "--binary", "HEAD", "--", *seed_paths])
     if patch.strip():
@@ -3183,9 +3357,9 @@ def seed_worktree(root: Path, target: Path, seed_paths: Sequence[str]) -> None:
             raise PlanError(f"seed path escapes the repository: {relative}")
         reject_seed_symlinks(source)
         destination = target / relative
-        safe_destination(root, destination)
+        safe_destination(home, destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        safe_destination(root, destination)
+        safe_destination(home, destination)
         shutil.copy2(source, destination, follow_symlinks=False)
 
 
@@ -3427,6 +3601,9 @@ def build_invocation(
             args.append("--disable-slash-commands")
         if "--add-dir" in help_text:
             args += ["--add-dir", str(cwd)]
+            if worker.get("reviewDiff"):
+                # A diff too long for the command line is read from review.diff in the worker folder.
+                args += ["--add-dir", str(worker_dir)]
         if model:
             args += ["--model", model]
         if effort:
@@ -4146,6 +4323,38 @@ def path_guard_violations(
     return violations[:MAX_LISTED_PATHS]
 
 
+def acceptance_environment() -> Dict[str, str]:
+    environment = {key: value for key, value in os.environ.items() if key != "CLAUDECODE" and key != WORKER_ENV_FLAG}
+    environment.setdefault("PYTHONUTF8", "1")
+    environment.setdefault("PYTHONIOENCODING", "utf-8")
+    return environment
+
+
+def run_prepare(acceptance: Dict[str, Any], cwd: Path, worker_dir: Path) -> List[Dict[str, Any]]:
+    """Run the prepare commands in order; a failure is recorded and never stops the acceptance check."""
+    target = cwd / acceptance["cwd"] if acceptance["cwd"] else cwd
+    environment = acceptance_environment()
+    records: List[Dict[str, Any]] = []
+    with (worker_dir / "prepare.log").open("wb", buffering=0) as log_file:
+        for step in acceptance["prepare"]:
+            record: Dict[str, Any] = {"command": [step["command"], *step["args"]], "exitCode": None, "timedOut": False}
+            try:
+                launch = [*launch_command(resolve_executable(step["command"])), *step["args"]]
+                process = start_process(launch, target, subprocess.DEVNULL, log_file, subprocess.STDOUT, environment)
+                try:
+                    record["exitCode"] = process.wait(timeout=step["timeoutSeconds"])
+                except subprocess.TimeoutExpired:
+                    stop_process_tree(process)
+                    record["timedOut"] = True
+                finally:
+                    close_process_job(process)
+            except (OSError, PlanError) as error:
+                record["error"] = str(error)
+                log_file.write(f"{step['command']}: {error}\n".encode("utf-8", errors="replace"))
+            records.append(record)
+    return records
+
+
 def run_acceptance(acceptance: Dict[str, Any], cwd: Path, worker_dir: Path) -> Dict[str, Any]:
     target = cwd / acceptance["cwd"] if acceptance["cwd"] else cwd
     log_path = worker_dir / "acceptance.log"
@@ -4154,9 +4363,7 @@ def run_acceptance(acceptance: Dict[str, Any], cwd: Path, worker_dir: Path) -> D
         "exitCode": None, "timedOut": False, "durationSeconds": 0.0, "logPath": str(log_path), "tail": "", "error": None,
     }
     started = time.monotonic()
-    environment = {key: value for key, value in os.environ.items() if key != "CLAUDECODE" and key != WORKER_ENV_FLAG}
-    environment.setdefault("PYTHONUTF8", "1")
-    environment.setdefault("PYTHONIOENCODING", "utf-8")
+    environment = acceptance_environment()
     try:
         launch = [*launch_command(resolve_executable(acceptance["command"])), *acceptance["args"]]
         with log_path.open("wb") as log_file:
@@ -4840,6 +5047,14 @@ def run_worker(
         if quota_stop is not None:
             tracker.finish(worker_id, {})
             return settle(status="skipped", error=quota_stop, failureKind="quota_low")
+    if worker.get("reviewDiff"):
+        # Before the budget admits the unit: a bad ref must cost no provider call.
+        try:
+            worker = {**worker, "task": review_diff_task(worker, Path(worker["cwd"]), worker_dir)}
+            prompt_path.write_text(worker["task"], encoding="utf-8")
+        except (OSError, PlanError) as error:
+            tracker.finish(worker_id, {})
+            return settle(status="failed", failureKind="error", error=str(error))
     refusal, cost_cap = tracker.admit(worker_id, worker["provider"] == "claude")
     if refusal is not None:
         tracker.finish(worker_id, {})
@@ -4962,6 +5177,12 @@ def run_worker(
                     run_git(cwd, ["apply", "--recount", str(proposal)])
             except (OSError, PlanError) as proposal_error:
                 status, kind, error = "failed", "invalid_output", str(proposal_error)
+        prepare = (worker.get("acceptance") or {}).get("prepare")
+        if prepare and status == "succeeded" and worker["mode"] == "write" and worker["isolate"]:
+            # A worker already out of scope gets no host command run over its files.
+            early = checkout_snapshot(guard_root, ignore=[run_dir]) if guard_root else None
+            if not guard or (early is not None and not path_guard_violations(guard, guard_before, early)):
+                outcome["prepare"] = run_prepare(worker["acceptance"], cwd, worker_dir)
         if guard and guard_root is not None and guard_before is not None:
             guard_after = checkout_snapshot(guard_root, ignore=[run_dir])
             if guard_after is None:
@@ -6282,7 +6503,36 @@ def dirty_checkout(cwd: str) -> bool:
         return False
 
 
-def plan_warnings(plan: Dict[str, Any]) -> List[str]:
+def pinned_provider_hint(worker: Dict[str, Any], policy: Dict[str, Any], usage: Dict[str, Any]) -> Optional[str]:
+    """Say when quota routing would have placed a pinned unit elsewhere. Advice only; never raises."""
+    try:
+        pinned = worker["requestedProvider"]
+        # A unit already moved off its pin carries its own routing note; claudeSkills cannot run on auto.
+        if (pinned in ("auto", "freellmapi", "custom") or worker["provider"] != pinned or worker.get("resume")
+                or worker.get("continued") or worker.get("claudeSkills")):
+            return None
+        threshold = usage["criticalThreshold"]
+        pinned_room = quota.headroom(usage["providers"].get(pinned), threshold)
+        if pinned_room is None:
+            return None
+        lead = routing.lead_family(os.environ, policy, available_builtin_providers())
+        first_choice = worker.get("roleProviders") or ([lead] if lead else [])
+        other, reason, room = routing.pick_provider(
+            routing_candidates(worker, policy, usage), usage, first_choice, policy["providerOrder"])
+        if other is None or other == pinned or room is None:
+            return None
+        if not (room - pinned_room >= PINNED_HINT_POINTS or (pinned_room <= 0 and room > 0)):
+            return None
+        hint = (f"{worker['id']}: provider {pinned} is pinned; the router would pick {other} ({reason}); "
+                "use provider auto to let quota decide")
+        if worker.get("pinnedModel"):
+            hint += " (and drop model and effort, which auto does not accept)"
+        return hint
+    except Exception:
+        return None
+
+
+def plan_warnings(plan: Dict[str, Any], usage: Optional[Dict[str, Any]] = None) -> List[str]:
     workers = plan["workers"]
     warnings: List[str] = []
     blind = []
@@ -6305,14 +6555,20 @@ def plan_warnings(plan: Dict[str, Any]) -> List[str]:
         )
     for worker in workers:
         name = worker["id"]
+        hint = pinned_provider_hint(worker, plan["policy"], usage) if usage is not None else None
+        if hint:
+            warnings.append(hint)
         if (worker["provider"] == "agy" and worker["mode"] == "write" and worker.get("requires")
                 and not merged_allow_commands(worker, Path(worker["cwd"]))):
             warnings.append(f"{name}: agy runs headless with every shell command denied; list the exact commands it "
                             "needs in allowCommands (or set acceptance) so it can run "
                             + ", ".join(worker["requires"]))
-        if worker["provider"] == "agy" and worker["mode"] == "read-only" and AGY_COMMAND_REQUEST.search(task_text(worker)):
+        requested = task_text(worker)
+        if worker.get("reviewDiff"):
+            requested = REVIEW_DIFF_REQUEST.sub(" ", requested)
+        if worker["provider"] == "agy" and worker["mode"] == "read-only" and AGY_COMMAND_REQUEST.search(requested):
             warnings.append(f"{name}: a read-only agy worker cannot run shell commands; give it the output as a file "
-                            "or use Codex or Claude")
+                            "or use Codex or Claude, or set reviewDiff so the runner attaches the diff")
         if worker["provider"] == "agy" and worker["idleTimeoutSeconds"] is not None:
             warnings.append(f"{name}: agy only emits JSON at completion; idleTimeoutSeconds is ignored")
         custom_args = worker.get("args", []) if worker["provider"] == "custom" else []
@@ -6766,7 +7022,7 @@ def plan_payload(
         ),
         "listPriceEstimate": {"label": advisory["label"], "asOf": advisory["asOf"]},
         "quotaForecast": advisory["quotaForecast"],
-        "warnings": plan_warnings(plan) + advisory["warnings"],
+        "warnings": plan_warnings(plan, advisory_usage(policy_path)) + advisory["warnings"],
     }
 
 
@@ -7719,7 +7975,11 @@ def doctor_payload(policy_path: Path, cwd: Optional[Path] = None) -> Dict[str, A
     elif policy and not policy["budget"]:
         hints.append("no default budget; policy set can add hard limits such as --max-calls")
     usage = usage_payload(policy_path, refresh=False)
+    unused = unused_agy_models(policy_path)
+    if unused:
+        hints.append(unused_agy_line(unused))
     return {
+        "unusedAgyModels": unused,
         "usage": usage,
         "usageSummary": usage_summary(usage),
         "mode": mode_payload("show", cwd, None, None, [], False),
@@ -8103,6 +8363,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.command == "models" and args.refresh_agy and refresh_agy_models(policy_path) is None:
                 print("warning: agy models listed nothing, so the Antigravity list stays as it was", file=sys.stderr)
             payload = usage_payload(policy_path) if args.command == "usage" else models_payload(policy_path)
+            if args.command == "usage":
+                unused = unused_agy_models(policy_path)
+                payload["unusedAgyModels"] = unused
+                # stdout stays pure JSON; the readable line goes with the other notes on stderr
+                if unused:
+                    print(unused_agy_line(unused), file=sys.stderr)
             print(json.dumps(payload, indent=2, ensure_ascii=False))
             return 0
         if args.command == "doctor":
@@ -8242,7 +8508,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "maxConcurrent": plan["maxConcurrent"],
                 "budget": plan["budget"],
                 "policyPath": str(policy_path),
-                "warnings": plan_warnings(plan),
+                "warnings": plan_warnings(plan, advisory_usage(policy_path)),
                 "workers": [
                     {
                         "id": worker["id"],

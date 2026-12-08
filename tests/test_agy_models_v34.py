@@ -165,7 +165,7 @@ if __name__ == "__main__":
 class ModelPatternScopeTest(Base):
     def test_app_errors_about_models_are_not_model_unavailable(self):
         log = self.root / "stderr.log"
-        log.write_text("Illuminate\Database\Eloquent\ModelNotFoundException: model User not found", encoding="utf-8")
+        log.write_text(r"Illuminate\Database\Eloquent\ModelNotFoundException: model User not found", encoding="utf-8")
         kind, _ = runner.classify_failure("failed", "worker exited with status 1", log, "", False)
         self.assertNotEqual(kind, "model_unavailable")
         log.write_text("The model `gpt-9` does not exist or you do not have access to it.", encoding="utf-8")

@@ -293,8 +293,10 @@ does. Stop a wave that is no longer useful with `stop`; workers that already ran
 4. Give writers disjoint ownership. Use an isolated worktree for concurrent writers; a single
    writer may use the main checkout when existing user changes are preserved.
 5. Create a version-1 plan JSON outside the repository. `scripts/orchestrate.py scaffold
-   <strategy> --workers N` prints a valid skeleton to fill in. Use `strategy`, and use
-   `provider: auto` only when saved provider switching preferences may decide the provider. Set
+   <strategy> --workers N` prints a valid skeleton to fill in. Use `strategy`, and give workers
+   `provider: auto` with a `tier` so quota decides: pin a provider only when the user named it,
+   for a `resume`, or when a capability rules the others out. The dry-run warns when a pinned
+   provider has much less headroom than the router's pick. Set
    the plan's `budget` when one wave needs hard limits, and run `budget` when a limit covers every
    wave of the orchestration.
    Give the plan a `title`, the `playbook` and `phase` it runs, and a one-line `why`; give each
@@ -384,7 +386,14 @@ For any write worker the lead will not fully review, set these on the worker in 
 - `acceptance`: `{"command": ..., "args": [...]}` that the runner executes in the worker's checkout
   after it finishes, without a shell. A non-zero exit or timeout fails the unit with
   `acceptance_failed` whatever `STATUS:` the worker reported, and `acceptance.tail` holds the end
-  of the output for the retry brief.
+  of the output for the retry brief. `acceptance.prepare` runs up to three fixers (such as a
+  formatter) in the worktree first, so formatter-only failures do not cost a fix turn; a failed
+  acceptance gets one automatic fix turn by default (`acceptanceRetries`).
+- `reviewDiff`: for read-only reviewers, `{"base": "<ref>"}` makes the runner attach the diff to
+  the brief, so a reviewer without a shell (Antigravity headless) can review it. Review on the
+  standard tier, the strong tier only for risky diffs (security, data, money); re-review a fix
+  with `reviewDiff` on the fix commit only, on the cheap tier, instead of reviewing the whole
+  change again.
 
 - `requires`: programs the unit needs, such as `["php"]`. A missing one fails the unit with
   `failureKind: environment` before it starts.

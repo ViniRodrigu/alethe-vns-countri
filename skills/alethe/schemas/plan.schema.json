@@ -119,7 +119,22 @@
             "command": { "type": "string", "minLength": 1 },
             "args": { "type": "array", "items": { "type": "string" } },
             "cwd": { "type": "string", "minLength": 1 },
-            "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 600 }
+            "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 600 },
+            "prepare": {
+              "type": "array",
+              "maxItems": 3,
+              "description": "Commands such as a formatter that an isolated writer's worktree runs, in order, right before the acceptance command. A failure is recorded and does not stop acceptance.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["command"],
+                "properties": {
+                  "command": { "type": "string", "minLength": 1 },
+                  "args": { "type": "array", "items": { "type": "string" } },
+                  "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 300 }
+                }
+              }
+            }
           }
         },
         "acceptanceRetries": {
@@ -128,6 +143,16 @@
           "maximum": 3,
           "default": 1,
           "description": "Automatic fix turns for an isolated writer whose acceptance check fails (0 disables)."
+        },
+        "reviewDiff": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["base"],
+          "description": "Read-only workers only. The runner appends git diff against base (uncommitted changes included) to the prompt, so a reviewer needs no shell.",
+          "properties": {
+            "base": { "type": "string", "pattern": "^[^-\\s][^\\s]*$" },
+            "paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "default": [] }
+          }
         }
       },
       "allOf": [
@@ -151,6 +176,10 @@
         {
           "if": { "required": ["acceptance"] },
           "then": { "required": ["mode"], "properties": { "mode": { "const": "write" } } }
+        },
+        {
+          "if": { "required": ["reviewDiff"] },
+          "then": { "required": ["mode"], "properties": { "mode": { "const": "read-only" } } }
         },
         {
           "if": { "properties": { "provider": { "const": "custom" } } },

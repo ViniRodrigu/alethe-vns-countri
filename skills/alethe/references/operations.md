@@ -341,6 +341,7 @@ worker reported the corresponding metric.
             |-- outcome.json
             |-- status.txt
             |-- diff.patch
+            |-- review.diff   from reviewDiff, optional
             `-- mark.json  from mark, optional
 ```
 
@@ -375,6 +376,33 @@ Besides its status, error, session, metrics and diff, `outcome.json` carries:
   `readOnlyWrites` lists the changed paths that were clean when the worker started, including
   changes left in a shared checkout.
 
+## Reviewing a diff without a shell
+
+A `mode: read-only` worker can carry `reviewDiff`, so that the reviewer does not have to run git.
+It works for every provider and is recommended for Antigravity reviewers, which cannot run shell
+commands headless (`permission_denied`).
+
+```json
+{
+  "id": "review", "provider": "agy", "mode": "read-only", "cwd": ".",
+  "reviewDiff": { "base": "main", "paths": ["src/api"] },
+  "task": "Review the diff below. Return findings with file and line evidence."
+}
+```
+
+- `base` (required): a git ref, without spaces and not starting with `-`.
+- `paths` (optional): paths relative to the worker's `cwd`, taken literally (no globs).
+
+Just before the worker starts, the runner runs `git diff <base> -- <paths>` and its `--stat` in the
+worker's `cwd` and appends both to the prompt under `## Diff under review`. Committed and
+uncommitted changes against `base` are included; untracked files are not. The full diff is saved
+as `review.diff` in the worker folder. The prompt holds at most 150000 characters of it and says
+when it was truncated. A prompt passed as a command-line argument (Antigravity, Kimi, custom with
+`promptTransport: argument`) is cut shorter to fit the operating system, 30000 characters in all on
+Windows, and names the `review.diff` file; split a large review by `paths` there. If git
+fails, for example on an unknown ref, the unit fails with `failureKind: error` before any provider
+call. The attached diff is not counted in `maxEstimatedPromptTokens`.
+
 ## Operator guards
 
 A write worker with `isolate: true` can carry `allowedPaths`, `forbiddenPaths` and `acceptance`.
@@ -408,6 +436,23 @@ one automatic fix turn on the same provider and model with the acceptance comman
 `acceptance.tail` in the brief. Each fix turn counts against `budget.maxCalls` and appends
 `{"from": provider, "to": provider, "reason": "acceptance failed; fix turn <k>", "fix": true, "at": ...}`
 to `failover` in `outcome.json` and `state.json` for the report.
+
+`acceptance.prepare` is for changes a worker's sandbox cannot make, such as running a formatter
+before a `--test` check. It takes up to 3 `{command, args, timeoutSeconds}` objects (300 seconds by
+default, 1 to 3600), validated like the acceptance command. They run only for isolated `write`
+units that succeeded, in order, right before `acceptance` (fix turns included), in the same folder
+and environment. Their combined output goes to `prepare.log`, and `prepare` in `outcome.json` lists
+`command`, `exitCode` and `timedOut` for each (plus `error` when it could not start). A failure or
+timeout does not stop acceptance. Files they change are part of the unit's diff, and the scope check
+runs after them, so they must stay inside `allowedPaths`. A worker that is already out of scope
+gets no prepare command.
+
+```json
+"acceptance": {
+  "command": "php", "args": ["vendor/bin/pint", "--test"],
+  "prepare": [{ "command": "php", "args": ["vendor/bin/pint"] }]
+}
+```
 
 ```json
 {
