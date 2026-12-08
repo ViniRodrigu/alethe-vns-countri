@@ -47,6 +47,7 @@ python scripts/orchestrate.py policy set economy
 python scripts/orchestrate.py policy set --backend skill --provider-switch automatic
 python scripts/orchestrate.py policy set --provider-order codex kimi agy claude
 python scripts/orchestrate.py policy set --conserve-providers claude --max-workers 1
+python scripts/orchestrate.py policy set --spare-lead on
 python scripts/orchestrate.py policy reset
 ```
 
@@ -61,6 +62,9 @@ request always wins.
 validation with a clear choice, and `automatic` selects the first installed alternative in
 `providerOrder`. Automatic switching is refused when a worker pins a provider-specific model,
 effort, or resumed session.
+
+`spareLead` (boolean, default `false`) keeps worker units off the lead's own provider family when
+other providers have headroom. Turn it on or off with `policy set --spare-lead on|off`.
 
 `budget` holds default execution limits with the same fields a plan accepts: `maxCalls`,
 `maxWallSeconds`, `maxEstimatedPromptTokens`, `maxReportedTokens`, and `maxReportedCostUsd`.
@@ -170,6 +174,21 @@ The lead family comes first from `policy.leadProvider` when that provider is ava
 Alethe detects Claude, Codex or Antigravity/Agy from the corresponding environment variable
 prefixes, then falls back to the first available provider in `policy.providerOrder`. An explicit
 `roles` list for a worker takes precedence over this lead-family choice.
+
+### Sparing the lead's family (`spareLead`)
+
+When `policy.spareLead` is `true` and a lead family is known:
+
+- **Last-resort routing order:** `pick_provider` strips the lead from `first_choice` (keeping
+  explicit `roleProviders` unless they equal only the lead) and passes `last_resort=[lead]`. It
+  picks in order: (a) non-lead `first_choice` providers with positive headroom, (b) other non-lead
+  candidates with the most positive headroom, (c) the lead family with positive headroom as a last
+  resort, and (d) unknown-quota then past-threshold fallbacks with the lead after all other
+  candidates. Explicit `roles` mappings to other providers still win for their own role.
+- **PreToolUse agent guard (`hook.py`):** While `spareLead` is `true`, the `agentGuard` action
+  (`ask`, `deny`, `warn`, or `off`) applies to implementation `Agent` subagents at any Claude quota,
+  not only past `quota.criticalThreshold`, reminding the lead to send the unit to an alethe worker
+  instead. Read-only exploration subagents keep their existing treatment.
 
 ## Keep handoffs small
 

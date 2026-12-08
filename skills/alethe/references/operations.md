@@ -25,7 +25,8 @@ python scripts/orchestrate.py dry-run <plan.json> --write <preview.json>
 python scripts/orchestrate.py plan-view <plan.json> [--master TEXT]
 python scripts/orchestrate.py new "Rename the login helper" --playbook scout-then-build --why "..."
 python scripts/orchestrate.py run <plan.json> --in current --detach
-python scripts/orchestrate.py wait --timeout 60
+python scripts/orchestrate.py run <plan.json> --brief
+python scripts/orchestrate.py wait --timeout 60 --brief
 python scripts/orchestrate.py wait --run-dir <folder> --timeout 60
 python scripts/orchestrate.py budget --max-calls 8 --max-reported-cost-usd 2
 python scripts/orchestrate.py note "review: the diff was three lines" --kind skip
@@ -33,6 +34,7 @@ python scripts/orchestrate.py status
 python scripts/orchestrate.py stop
 python scripts/orchestrate.py mark <worker> used --why "merged as is"
 python scripts/orchestrate.py report
+python scripts/orchestrate.py report <folder> --format brief
 python scripts/orchestrate.py report <folder> --format json --write <report.json>
 python scripts/orchestrate.py list
 python scripts/orchestrate.py use <folder>
@@ -403,6 +405,15 @@ Windows, and names the `review.diff` file; split a large review by `paths` there
 fails, for example on an unknown ref, the unit fails with `failureKind: error` before any provider
 call. The attached diff is not counted in `maxEstimatedPromptTokens`.
 
+## Graphify code map
+
+When a worker's repository root (`cwd`) contains `graphify-out/graph.json`, the runner appends a
+`## Code map` section to its prompt instructing it to query the knowledge graph
+(`graphify query "<question>"`, `graphify explain "<name>"`, or `graphify path "<A>" "<B>"`) before
+broad searches or reading many files. The hint is skipped when the task already mentions
+`graphify` or for read-only Antigravity workers (which cannot run shell commands). For Antigravity
+writers, `graphify` is automatically added to the commands allowed headless.
+
 ## Operator guards
 
 A write worker with `isolate: true` can carry `allowedPaths`, `forbiddenPaths` and `acceptance`.
@@ -487,7 +498,10 @@ text; each worker's `prompt.txt` does.
 orchestration: what each worker did and why, where it ran, how long it took, the tokens and cost
 its CLI reported, and what is left to review. Without a path it prefers the current orchestration;
 only when none is selected does it fall back to the latest temporary run. Markdown is the default;
-`--format json` returns the same data for tools, and `--write <file>` also saves it.
+`--format brief` prints a compact plain-text wave summary (one line per worker, diff stats,
+acceptance pass/fail, and the run folder path), which is recommended for the lead after each wave
+via `run --brief`, `wait --brief`, or `report --format brief`. `--format json` returns the full
+data for tools, and `--write <file>` also saves it.
 
 The report never estimates. Claude Code reports tokens and a cost at API prices, Codex reports
 tokens only, and other CLIs report whatever their output carries, often nothing; the report says

@@ -456,4 +456,21 @@ asks for that exact change.
   mechanical work; keep ambiguity and integration with the lead or a capable reviewer.
 - A failed worker may be retried once only when the error has a specific correctable cause.
 
+### Spare the lead
+
+When the user asks to save the lead's own quota ("economize o Claude", "use the others first"),
+confirm and run `policy set --spare-lead on`: the lead's family becomes the last resort for
+`provider: auto` and its implementation subagents are guarded at any quota. Then the lead spends
+tokens only on deciding and integrating:
+
+- Map code with a read-only scout worker (or `graphify query` when `graphify-out/` exists), not
+  by reading many files yourself.
+- After a wave read `report --format brief` (or `run --brief`), never the JSON report or
+  transcripts. Open a diff only for a unit whose acceptance or reviewer flagged something.
+- Review through a reviewer worker with `reviewDiff` on another family; read its findings and the
+  diff stat, then the flagged hunks only. A second full lead review of the same diff is waste.
+- Do not rerun the full test suite after a unit whose acceptance already ran it; run it once after
+  integrating the wave.
+- Keep plan briefs short: name files, interfaces and the acceptance command; let the worker read.
+
 Do not commit, push, tag, release, or open a pull request unless the user explicitly asked for it.

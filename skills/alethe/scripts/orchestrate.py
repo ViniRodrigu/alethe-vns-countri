@@ -187,6 +187,7 @@ DEFAULT_POLICY: Dict[str, Any] = {
     "defaultStrategy": "auto",
     "providerSwitch": "ask",
     "agentGuard": "ask",
+    "spareLead": False,
     "providerOrder": list(BUILTIN_PROVIDERS),
     "conserveProviders": [],
     "maxWorkers": MAX_WORKERS,
@@ -2237,6 +2238,9 @@ def validate_policy(raw: Any) -> Dict[str, Any]:
     agent_guard = raw.get("agentGuard", DEFAULT_POLICY["agentGuard"])
     if agent_guard not in AGENT_GUARD_MODES:
         raise PlanError("policy.agentGuard must be " + ", ".join(AGENT_GUARD_MODES))
+    spare_lead = raw.get("spareLead", DEFAULT_POLICY["spareLead"])
+    if not isinstance(spare_lead, bool):
+        raise PlanError("policy.spareLead must be a boolean")
     max_workers = raw.get("maxWorkers", DEFAULT_POLICY["maxWorkers"])
     max_concurrent = raw.get("maxConcurrent", DEFAULT_POLICY["maxConcurrent"])
     for label, value in (("maxWorkers", max_workers), ("maxConcurrent", max_concurrent)):
@@ -2253,6 +2257,7 @@ def validate_policy(raw: Any) -> Dict[str, Any]:
         "providerSwitch": provider_switch,
         **({"leadProvider": raw["leadProvider"]} if "leadProvider" in raw else {}),
         "agentGuard": agent_guard,
+        "spareLead": spare_lead,
         "providerOrder": validate_provider_list(
             raw.get("providerOrder", DEFAULT_POLICY["providerOrder"]),
             "policy.providerOrder",
@@ -2330,8 +2335,10 @@ def choose_provider(
             needed = "read-only " if read_only else ""
             raise PlanError(f"no unconserved built-in provider can run a {needed}worker")
         if usage is not None:
-            first_choice = worker.get("roleProviders") or ([lead] if lead else [])
-            provider, reason, _ = routing.pick_provider(candidates, usage, first_choice, policy["providerOrder"])
+            first_choice, last_resort = routing.spare_lead_choices(policy, lead, worker.get("roleProviders") or ())
+            provider, reason, _ = routing.pick_provider(
+                candidates, usage, first_choice, policy["providerOrder"], last_resort=last_resort
+            )
             worker["routingReason"] = reason
             if provider is None:
                 raise PlanError(reason)
@@ -2546,11 +2553,45 @@ def project_commands(cwd: Path) -> List[str]:
     return list(dict.fromkeys(commands))
 
 
+GRAPHIFY_HINT = (
+    "## Code map\n\n"
+    "This repository has a graphify knowledge graph. Before broad searches or reading many files, "
+    'run graphify query "<question>" (or graphify explain "<name>" / graphify path "<A>" "<B>"); '
+    "read raw files only for the lines it points to."
+)
+
+
+def has_graphify(cwd: Path, worker: Optional[Mapping[str, Any]] = None) -> bool:
+    candidates = [cwd]
+    if worker and worker.get("cwd"):
+        worker_cwd = Path(worker["cwd"])
+        if worker_cwd not in candidates:
+            candidates.append(worker_cwd)
+    for path in candidates:
+        root = checkout_root(path) or path
+        if (root / "graphify-out" / "graph.json").is_file() or (path / "graphify-out" / "graph.json").is_file():
+            return True
+    return False
+
+
+def graphify_task(worker: Dict[str, Any], cwd: Path) -> Optional[str]:
+    """Append the graphify code-map hint when the repository has a graph and the worker can run it."""
+    if worker["provider"] == "agy" and worker["mode"] == "read-only":
+        return None
+    if "graphify" in worker["task"].lower():
+        return None
+    if not has_graphify(cwd, worker):
+        return None
+    return f"{worker['task'].rstrip()}\n\n{GRAPHIFY_HINT}\n"
+
+
 def merged_allow_commands(worker: Dict[str, Any], cwd: Path) -> List[str]:
     """The commands a headless agy writer may run: the plan's list, or the project's checks when it names none."""
     commands = list(worker.get("allowCommands") or [])
     if not worker.get("allowCommandsExplicit"):
         commands += project_commands(cwd)
+    if has_graphify(cwd, worker):
+        commands.append("graphify")
     return list(dict.fromkeys(commands))
 
 
@@ -4775,7 +4816,10 @@ def run_worker_with_failover(
                               and p not in policy["conserveProviders"]
                               and p not in usage.get("monthlyBlocked", [])]
                 lead = routing.lead_family(os.environ, policy, available)
-                target, _, _ = routing.pick_provider(candidates, usage, [lead] if lead else [], policy["providerOrder"])
+                first_choice, last_resort = routing.spare_lead_choices(policy, lead)
+                target, _, _ = routing.pick_provider(
+                    candidates, usage, first_choice, policy["providerOrder"], last_resort=last_resort
+                )
                 settings = playbook_settings(policy_path) if target else None
             except (OSError, PlanError):
                 target = None
@@ -5047,6 +5091,10 @@ def run_worker(
         if quota_stop is not None:
             tracker.finish(worker_id, {})
             return settle(status="skipped", error=quota_stop, failureKind="quota_low")
+    hinted_task = graphify_task(worker, Path(worker["cwd"]))
+    if hinted_task is not None:
+        worker = {**worker, "task": hinted_task}
+        prompt_path.write_text(worker["task"], encoding="utf-8")
     if worker.get("reviewDiff"):
         # Before the budget admits the unit: a bad ref must cost no provider call.
         try:
@@ -6171,7 +6219,10 @@ def agent_guard_output(event: Dict[str, Any], cwd: Path, mode: Dict[str, Any], n
         check["planReminded"] = True
         atomic_write_json(cache_path, state)
     label = " ".join(str(tool_input.get(key) or "") for key in ("subagent_type", "description"))
-    guidance = lead_quota_guidance(usage, policy, available_builtin_providers())
+    installed = available_builtin_providers()
+    guidance = lead_quota_guidance(usage, policy, installed)
+    if not guidance and policy.get("spareLead"):
+        guidance = spare_lead_agent_guidance(usage, installed)
     decision = None
     if guidance and IMPLEMENTATION_AGENT.search(label or "general-purpose") and policy["agentGuard"] != "off":
         notes.append(guidance)
@@ -6370,6 +6421,18 @@ def exhausted_provider_guidance(usage: Dict[str, Any], prefer: Sequence[str], in
     return " ".join(lines)
 
 
+def spare_lead_agent_guidance(usage: Dict[str, Any], installed: Sequence[str]) -> str:
+    """Plain instruction for the lead when spareLead is on and an implementation Agent subagent is called."""
+    room, unknown = providers_with_room(usage, installed)
+    targets = room or unknown
+    names = ", ".join(PASSIVE_PROVIDER_LABELS.get(provider, provider) for provider in targets)
+    target_text = f" ({names})" if names else ""
+    return (
+        f"Alethe: spareLead is on, and every Agent subagent draws on Claude's quota. "
+        f"Send this implementation unit to an alethe worker{target_text} (new, run --detach, wait) instead."
+    )
+
+
 def lead_quota_guidance(usage: Dict[str, Any], policy: Dict[str, Any], installed: Sequence[str]) -> str:
     """Plain instruction for the lead when its own Claude quota is critical."""
     claude = usage["providers"].get("claude")
@@ -6516,9 +6579,11 @@ def pinned_provider_hint(worker: Dict[str, Any], policy: Dict[str, Any], usage: 
         if pinned_room is None:
             return None
         lead = routing.lead_family(os.environ, policy, available_builtin_providers())
-        first_choice = worker.get("roleProviders") or ([lead] if lead else [])
+        first_choice, last_resort = routing.spare_lead_choices(policy, lead, worker.get("roleProviders") or ())
         other, reason, room = routing.pick_provider(
-            routing_candidates(worker, policy, usage), usage, first_choice, policy["providerOrder"])
+            routing_candidates(worker, policy, usage), usage, first_choice, policy["providerOrder"],
+            last_resort=last_resort,
+        )
         if other is None or other == pinned or room is None:
             return None
         if not (room - pinned_room >= PINNED_HINT_POINTS or (pinned_room <= 0 and room > 0)):
@@ -6661,8 +6726,10 @@ def failover_target(
             continue
         candidates.append(provider)
     lead = routing.lead_family(os.environ, policy, available)
-    first_choice = worker.get("roleProviders") or ([lead] if lead else [])
-    provider, _, headroom = routing.pick_provider(candidates, usage, first_choice, policy["providerOrder"])
+    first_choice, last_resort = routing.spare_lead_choices(policy, lead, worker.get("roleProviders") or ())
+    provider, _, headroom = routing.pick_provider(
+        candidates, usage, first_choice, policy["providerOrder"], last_resort=last_resort
+    )
     return provider if blocked or (headroom is not None and headroom > 0) else None
 
 
@@ -6794,6 +6861,7 @@ def run_batch(
     background: bool = False,
     allow_low_quota: bool = False,
     allow_strong: bool = False,
+    brief: bool = False,
 ) -> int:
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
@@ -6921,18 +6989,21 @@ def run_batch(
         pass
     budget_usage = tracker.usage()
     state.finish(status, {"budgetUsage": budget_usage})
-    print(
-        json.dumps(
-            {
-                "status": status,
-                "runDir": str(run_dir),
-                "budget": plan["budget"],
-                "budgetUsage": budget_usage,
-                "workers": outcomes,
-            },
-            ensure_ascii=False,
+    if brief:
+        print(render_brief(build_report([run_dir], orchestration)), end="")
+    else:
+        print(
+            json.dumps(
+                {
+                    "status": status,
+                    "runDir": str(run_dir),
+                    "budget": plan["budget"],
+                    "budgetUsage": budget_usage,
+                    "workers": outcomes,
+                },
+                ensure_ascii=False,
+            )
         )
-    )
     return 0 if status == "done" else 1
 
 
@@ -7816,6 +7887,85 @@ def render_markdown(report: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def worker_acceptance(run_dir: Optional[str], worker_id: str) -> Optional[Dict[str, Any]]:
+    if not run_dir:
+        return None
+    outcome = read_optional_json(Path(run_dir) / "workers" / worker_id / "outcome.json")
+    if isinstance(outcome, dict) and isinstance(outcome.get("acceptance"), dict):
+        return outcome["acceptance"]
+    state = read_optional_json(Path(run_dir) / "state.json")
+    if isinstance(state, dict):
+        entry = (state.get("workers") or {}).get(worker_id)
+        if isinstance(entry, dict) and isinstance(entry.get("acceptance"), dict):
+            return entry["acceptance"]
+    return None
+
+
+def render_brief(report: Dict[str, Any]) -> str:
+    """Render a compact plain-text wave summary for the lead."""
+    totals = report["totals"]
+    runs = report["runs"]
+    status = runs[-1]["status"] if runs else "unknown"
+    if len(runs) > 1:
+        status = f"{status} ({len(runs)} waves)"
+    head = [f"status: {status}", f"wall {human_seconds(totals['wallSeconds'])}", counted(totals["calls"], "call")]
+    if totals["costUsd"] is not None:
+        head.append(human_cost(totals["costUsd"]))
+    if totals["tokens"] is not None:
+        head.append(f"{human_count(totals['tokens'])} tokens")
+    succeeded = totals["statuses"].get("succeeded", 0)
+    sub = f"{succeeded}/{totals['workers']} workers succeeded"
+    if report.get("title"):
+        sub = f"{report['title']} — {sub}"
+    lines = ["  ".join(head), sub]
+    for run in runs:
+        for worker in run["workers"]:
+            acceptance = (
+                worker["acceptance"]
+                if isinstance(worker.get("acceptance"), dict)
+                else worker_acceptance(run.get("runDir"), worker["id"])
+            )
+            acc_label = (
+                ("pass" if acceptance.get("passed") else "fail")
+                if isinstance(acceptance, dict) and "passed" in acceptance
+                else "none"
+            )
+            provider = worker.get("provider") or "?"
+            model = (
+                worker.get("model")
+                or (", ".join(worker["billedModels"]) if worker.get("billedModels") else None)
+                or "default"
+            )
+            w_status = worker.get("status") or "unknown"
+            if worker.get("failureKind"):
+                w_status += f" {worker['failureKind']}"
+            diff = worker.get("diff") or {}
+            diff_str = f"{diff.get('files', 0)} files +{diff.get('insertions', 0)} -{diff.get('deletions', 0)}"
+            dur = worker.get("durationSeconds")
+            dur_str = f"{int(round(dur))}s" if dur is not None else "-s"
+            cost_str = f"  {human_cost(worker['costUsd'])}" if worker.get("costUsd") is not None else ""
+            note_raw = worker.get("summary") or (str(worker["error"]).splitlines()[0] if worker.get("error") else "")
+            note = " ".join(str(note_raw).split())
+            if len(note) > 140:
+                note = note[:137].rstrip() + "..."
+            tail_note = f"  — {note}" if note else ""
+            lines.append(
+                f"{worker['id']}  {provider}/{model}  {w_status}  acceptance {acc_label}  "
+                f"{diff_str}  {dur_str}{cost_str}{tail_note}"
+            )
+            if worker.get("status") != "succeeded" and isinstance(acceptance, dict):
+                acc_tail = str(acceptance.get("tail") or "")
+                non_empty = [ln.strip() for ln in acc_tail.splitlines() if ln.strip()]
+                if non_empty:
+                    tail_line = non_empty[-1]
+                    if len(tail_line) > 200:
+                        tail_line = tail_line[:197].rstrip() + "..."
+                    lines.append(f"  {tail_line}")
+    if runs:
+        lines.append(runs[-1]["runDir"])
+    return "\n".join(lines) + "\n"
+
+
 def render_status(report: Dict[str, Any]) -> str:
     totals = report["totals"]
     head = [report["title"] or "Orchestration"]
@@ -8062,6 +8212,8 @@ def update_policy(args: argparse.Namespace, policy_path: Path) -> Dict[str, Any]
         policy["providerSwitch"] = args.provider_switch
     if getattr(args, "agent_guard", None):
         policy["agentGuard"] = args.agent_guard
+    if getattr(args, "spare_lead", None):
+        policy["spareLead"] = args.spare_lead == "on"
     if args.provider_order:
         policy["providerOrder"] = validate_provider_list(
             args.provider_order, "provider order", allow_empty=False
@@ -8208,6 +8360,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_parser.add_argument(
         "--allow-low-quota", action="store_true", help="start workers past quota.stopAt; only after the user agrees"
     )
+    run_parser.add_argument("--brief", action="store_true", help="print a compact plain-text wave summary")
     report_parser = subparsers.add_parser(
         "report", help="explain what runs did, why, and what they reported spending"
     )
@@ -8217,7 +8370,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=Path,
         help="run directories, or a folder holding one per wave; defaults to the latest run",
     )
-    report_parser.add_argument("--format", choices=["markdown", "json", "html"], default="markdown")
+    report_parser.add_argument("--format", choices=["markdown", "json", "html", "brief"], default="markdown")
     report_parser.add_argument(
         "--write", type=Path, help=f"also save the report to this file; html defaults to {REPORT_PAGE_FILE} in the folder"
     )
@@ -8233,6 +8386,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     wait_parser.add_argument("--run-dir", type=Path, help="alias for folder")
     wait_parser.add_argument("--timeout", type=int, default=DEFAULT_WAIT_SECONDS,
                              help="seconds to wait, 0-540 per loop; larger values use repeated loops")
+    wait_parser.add_argument("--brief", action="store_true", help="print a compact plain-text wave summary")
     new_parser = subparsers.add_parser("new", help="start an orchestration folder and make it the current one")
     new_parser.add_argument("title", nargs="?")
     new_parser.add_argument("--title", dest="title_option", help="alias for the positional title")
@@ -8293,6 +8447,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     policy_parser.add_argument("--provider-switch", choices=["ask", "automatic", "never"])
     policy_parser.add_argument("--agent-guard", choices=list(AGENT_GUARD_MODES),
                                help="what the PreToolUse hook does with an implementation Agent subagent while Claude is critical")
+    policy_parser.add_argument("--spare-lead", choices=["on", "off"],
+                               help="keep worker units off the lead's own provider family when other providers have headroom")
     policy_parser.add_argument("--provider-order", nargs="+", choices=list(BUILTIN_PROVIDERS))
     policy_parser.add_argument(
         "--conserve-providers", nargs="*", choices=list(BUILTIN_PROVIDERS)
@@ -8388,6 +8544,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise PlanError("--no-open only applies to --format html")
             if args.format == "json":
                 text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+            elif args.format == "brief":
+                text = render_brief(report)
             else:
                 text = render_markdown(report)
             if args.write:
@@ -8407,7 +8565,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.folder is not None and args.run_dir is not None:
                 raise PlanError("use either folder or --run-dir, not both")
             folder = args.folder if args.folder is not None else args.run_dir
-            print(json.dumps(wait_payload(folder, args.timeout), indent=2, ensure_ascii=False))
+            payload = wait_payload(folder, args.timeout)
+            if args.brief:
+                print(render_brief(payload), end="")
+            else:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
             return 0
         if args.command == "new":
             if args.title is not None and args.title_option is not None:
@@ -8563,7 +8725,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args._background and sys.stdin.buffer.read(1) != b"1":
             raise PlanError("detached launcher exited before preparing the run")
         return run_batch(args.plan, run_dir, policy_path, args.strategy, args._background, args.allow_low_quota,
-                         allow_strong=args.allow_strong)
+                         allow_strong=args.allow_strong, brief=args.brief)
     except PlanError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
