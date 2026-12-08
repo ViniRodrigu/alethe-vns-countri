@@ -3,6 +3,20 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 35
+
+- Quota decides again: the skill tells leads to give workers `provider: auto` with a tier, and the
+  dry-run warns when a pinned provider has much less headroom than the router's pick.
+- `doctor` and `usage` list Antigravity models that no tier uses, so a plan upgrade that adds
+  models shows up.
+- `reviewDiff` (`{"base": "<ref>", "paths": [...]}`) attaches the diff to a read-only reviewer's
+  brief (capped at 150000 characters, full copy in `review.diff`), so Antigravity can review
+  without a shell.
+- `acceptance.prepare` runs up to three fixers, such as a formatter, in the worktree before the
+  acceptance command; output in `prepare.log`, scope still checked after it.
+- A worktree made from an alethe worktree is created under the main checkout instead of nesting
+  until Windows paths get too long.
+
 ## 34
 
 - Antigravity models stay valid: the bundled tiers use `gemini-4-hydrogen-low|medium|high`, alethe
