@@ -3,6 +3,18 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 36
+
+- `policy set --spare-lead on`: the lead's own family becomes the last resort for `provider: auto`
+  and quota failover, so a Claude Code lead stops sending worker units to Claude while Antigravity
+  or Codex have room; the agent guard then covers implementation subagents at any Claude quota.
+- `run --brief`, `wait --brief` and `report --format brief` print one line per worker (status,
+  acceptance, diff size, time, cost) instead of the full JSON, for the lead to read after a wave.
+- Workers in a repository with `graphify-out/graph.json` get a short Code map hint to query the
+  graph before broad searches; Antigravity writers may run `graphify` headless.
+- SKILL.md: "Spare the lead" lists how the lead saves its own tokens (scouts, brief reports,
+  reviewer workers with `reviewDiff`, one suite run per wave).
+
 ## 35
 
 - Quota decides again: the skill tells leads to give workers `provider: auto` with a tier, and the
