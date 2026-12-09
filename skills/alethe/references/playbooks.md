@@ -258,3 +258,17 @@ the lead from evidence; budget conditions, `spent-above` among them, use the pla
 `price-above` reads the price table `models` shows: the bundled `prices.json` overlaid by
 `alethe-prices.json` next to the policy, keyed `provider/model`. It is a planning choice the lead
 makes before the wave.
+
+## Two-phase audit (`review-then-audit`)
+
+`review-then-audit` splits a bounded unit into two single-worker waves:
+
+1. **Executor (`execute`):** runs on the `cheap` or `standard` tier with `mode: write` and
+   `isolate: true`, producing the diff and running the unit's checks.
+2. **Auditor (`audit`):** runs on the `strong` tier (from another provider family when available)
+   with `mode: read-only`, `reviewDiff` and `auditOf: "<executor-id>"`, reading only the diff
+   and cited lines.
+
+When the auditor reports confirmed findings (`FAIL` or `NOT_PROVEN`), send them back to the
+executor's worktree with `orchestrate.py fix <executor-id> --notes "..."`. `build_report` links
+the two waves via `executedBy` and `auditedBy`, and `report --format brief` shows `auditado por <id>`.

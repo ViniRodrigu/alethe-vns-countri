@@ -283,7 +283,7 @@ class PlaybookSettingsTest(unittest.TestCase):
         payload = json.loads(output)
         self.assertEqual(payload["profile"], "base")
         self.assertEqual(payload["providers"], ["claude", "codex", "agy"])
-        self.assertEqual(len(payload["pickOrder"]), 11)
+        self.assertEqual(len(payload["pickOrder"]), 12)
         self.assertEqual({item["id"] for item in payload["playbooks"]}, set(runner.playbook_settings(self.policy)["playbooks"]))
         self.assertTrue(all(set(item) == {"id", "name", "pickWhen"} for item in payload["playbooks"]))
 

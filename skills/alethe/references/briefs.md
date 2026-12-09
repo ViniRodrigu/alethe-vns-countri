@@ -31,7 +31,10 @@ A brief describes one unit, not the session's history. Point to files instead of
 
 The runner appends the worker contract, which ends with a `STATUS:` and a `SUMMARY:` line. Treat
 `BLOCKED` and `NEEDS_CONTEXT` as a question back: change the context, the tier or the scope before
-sending the unit again, and never resend the same brief to the same model.
+sending the unit again, and never resend the same brief to the same model. For `strategy: delegate`
+units that finish some parts while others stay blocked, list each uncompleted part on its own
+`BLOCKED: <part-id>: <reason>` line in the handoff so the runner records `blockedParts` and marks
+the unit `partial` when acceptance passes.
 
 ## Resolving NEEDS_CONTEXT with an external state file
 

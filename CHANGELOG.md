@@ -3,6 +3,30 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 39
+
+Two-level delegation (`strategy: delegate`), `review-then-audit`, and review fixes:
+
+- `strategy: delegate` with per-unit `budget` (`maxCalls` required; `mode: write`, `isolate: true`,
+  `tier: strong`): the sub-master writes `.alethe/subplan.json` and ends with `STATUS: DELEGATE`,
+  and the runner validates it with `validate_subplan` (no nested `delegate`, no `tier: strong`
+  children, `isolate: true` required, `allowedPaths` bounded by parent, `cwd` forced to the
+  sub-master's worktree; one retry on invalid subplan).
+- Nested sub-wave in `workers/<id>/children/` charged to the unit's `BudgetTracker`, reserving 1
+  call and 15% of `maxReportedTokens` and `maxWallSeconds` (`AUDIT_RESERVE_FRACTION`) for the
+  `tag="audit"` resume turn; accepted child patches apply via `git apply --3way` with conflicts
+  reported to the audit turn.
+- Unit status `partial` when acceptance passes with `BLOCKED:` handoff lines or failed children;
+  second `STATUS: DELEGATE` on audit becomes a `BLOCKED` part instead of launching another wave.
+- Report tree in `report --format brief` (`  ├ ` / `  └ ` lines and `(sub-mestre <tokens>)`),
+  `children` in JSON reports, provider totals including children, and `concerns` warning when the
+  sub-master spends more tokens than its children combined.
+- `review-then-audit` playbook role (cheap/standard `execute` writer + strong `audit` reader with
+  `reviewDiff` and `auditOf`) and `executedBy`/`auditedBy` linking in `build_report`.
+- Review fixes: `delegate needs resume` validation for providers without resume, `STOP_FILE` during
+  a sub-wave stops cleanly with `stopped on request`, child patch conflicts surface in
+  `audit-prompt.txt`, and sub-master vs. children token warnings.
+
 ## 38
 
 Fixes from real use (CP3, Sprint 3c):

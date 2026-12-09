@@ -110,6 +110,7 @@ pickOrder:
   - { when: "One feature built in sequential steps", playbook: plan-execute }
   - { when: "Long, mostly mechanical task with a few hard decisions", playbook: advisor-escalation }
   - { when: "Hard, high-stakes bug worth paying for several attempts", playbook: best-of-n }
+  - { when: "A cheap or standard execution checked by a strong auditor", playbook: review-then-audit }
   - { when: "A finished diff before merge", playbook: review-gate }
   - { when: "Anything else, letting the conditions decide per unit", playbook: complete }
 
@@ -618,6 +619,50 @@ playbooks:
         tier: standard
         readOnly: true
         does: Report confirmed, refuted and unverified items separately.
+
+  review-then-audit:
+    name: Review, then audit
+    goal: A cheap or standard executor produces the work; a strong auditor from another family checks only the diff and cited lines.
+    pickWhen: A bounded task where a cheap or standard worker can execute and a strong auditor verifies with reviewDiff and auditOf.
+    saves: The strong tier is spent only on auditing and small fixes, never on writing the whole unit.
+    avoidWhen: The task is trivial (use direct) or needs two-level sub-waves (use strategy delegate).
+    phases:
+      - id: brief
+        role: planner
+        who: lead
+        tier: strong
+        readOnly: true
+        does: Hand the unit to one executor with clear paths, checks and acceptance criteria.
+      - id: execute
+        role: executor
+        tier: standard
+        readOnly: false
+        isolate: true
+        runner: economy
+        does: Implement the unit in its worktree (cheap or standard tier, mode write) and run its checks.
+        returns: Changed files, checks run, failures and risks.
+        gate: Checks and acceptance pass.
+        rules:
+          - if: light
+            use: { tier: cheap }
+      - id: audit
+        role: auditor
+        tier: strong
+        readOnly: true
+        runner: economy
+        does: Audit the finished diff with reviewDiff and auditOf (another provider family when available), reading only the diff and cited lines.
+        returns: Findings with file:line and a VERDICT line of PASS, FAIL or NOT_PROVEN.
+        gate: The verdict is PASS and no confirmed finding is left.
+      - id: fix
+        role: fixer
+        tier: strong
+        readOnly: false
+        isolate: true
+        runner: economy
+        after: audit
+        if: findings-left
+        then: recheck
+        does: Fix only the confirmed findings in the executor's worktree via orchestrate.py fix.
 
 sources:
   - https://github.com/anthropics/claude-cookbooks/tree/main/managed_agents

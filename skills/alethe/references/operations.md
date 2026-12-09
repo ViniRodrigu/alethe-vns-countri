@@ -623,3 +623,41 @@ narrower task or corrected invocation addresses a specific cause:
 A partial writer diff is untrusted until reviewed.
 
 Do not erase main-checkout changes after a failed non-isolated writer; inspect ownership first.
+
+## Delegação em dois níveis
+
+A large, divisible write unit can use a sub-master to plan, delegate a bounded sub-wave, audit,
+and consolidate into one verified result:
+
+- **Fields:** set `"strategy": "delegate"` (`DELEGATE_STRATEGY`), `"mode": "write"`,
+  `"isolate": true`, `"tier": "strong"`, and a per-unit `"budget"` with `"maxCalls"` (plus optional
+  `"maxReportedTokens"`, `"maxWallSeconds"`, etc.). `resume` cannot be set on a `delegate` unit,
+  and providers without resume capability (such as `custom`) fail validation with
+  `delegate needs resume`.
+- **Cycle:** on Turn 1, the sub-master writes `.alethe/subplan.json` (`SUBPLAN_FILE`) in its
+  worktree and ends with `STATUS: DELEGATE`. The runner removes `.alethe/subplan.json` from the
+  worktree and validates it with `validate_subplan`: children cannot use `strategy: delegate` or
+  `tier: strong`, must have `isolate: true`, must keep `allowedPaths` inside the parent's, and
+  have `cwd` forced to the sub-master's worktree. An invalid subplan returns to the sub-master once
+  via resume; a second refusal marks the unit `failed`. At most one `DELEGATE` is allowed per unit;
+  a second `STATUS: DELEGATE` during the audit turn is recorded as a `BLOCKED` part
+  (`"pediu outra sub-onda"`). Children run in `workers/<id>/children/` with worktrees branched
+  from the sub-master's worktree; accepted child patches are applied with `git apply --3way`
+  (conflicts are reported to the audit prompt), and the sub-master is resumed (`tag="audit"`) with
+  each child's status, acceptance, files, conflicts, and `SUMMARY:`.
+- **Reserve:** `split_delegate_budget` reserves `1` call and `15%` (`AUDIT_RESERVE_FRACTION = 0.15`,
+  `ceil(0.15 * x)`) of `maxReportedTokens` and `maxWallSeconds` for the audit turn. Children only
+  see the remaining budget, and each child call is charged to the unit's `BudgetTracker`.
+- **`partial` status:** after the parent unit's `acceptance` runs on the consolidated worktree, the
+  unit is `succeeded` if acceptance passed with no `blockedParts` or failed children, `partial` if
+  acceptance passed with remaining `BLOCKED:` parts or failed children, and `failed` if acceptance
+  failed. Batch status treats `partial` as partial success rather than `done`.
+- **Tree:** `report --format brief` indents children under the parent (`  ├ ` / `  └ `) with
+  provider/model, status, acceptance, and tokens, and shows `(sub-mestre <tokens>)` on the parent
+  line. `collect_run` and `--format json` expose `children` on the worker, provider totals include
+  children, and `concerns` warns (`sub-master spent more than its children`) when the sub-master
+  spends more tokens than all children combined.
+- **`auditOf`:** a read-only reviewer in a follow-up wave (such as `review-then-audit`) can set
+  `"auditOf": "<worker-id>"`. `build_report` links the runs in the same orchestration with
+  `"auditedBy": "<run>/<id>"` on the executed worker and `"executedBy": "<run>/<id>"` on the
+  auditor.
