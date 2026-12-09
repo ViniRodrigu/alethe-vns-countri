@@ -161,6 +161,20 @@
           "default": true,
           "description": "Send one short resume turn when a write worker finishes without STATUS: or SUMMARY: lines."
         },
+        "strategy": {
+          "const": "delegate"
+        },
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxCalls": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "maxWallSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+            "maxEstimatedPromptTokens": { "type": "integer", "minimum": 1 },
+            "maxReportedCostUsd": { "type": "number", "exclusiveMinimum": 0 },
+            "maxReportedTokens": { "type": "integer", "minimum": 1 }
+          }
+        },
         "reviewDiff": {
           "type": "object",
           "additionalProperties": false,
@@ -205,6 +219,17 @@
         {
           "if": { "properties": { "isolate": { "const": true } } },
           "then": { "properties": { "mode": { "const": "write" } } }
+        },
+        {
+          "if": { "required": ["strategy"], "properties": { "strategy": { "const": "delegate" } } },
+          "then": {
+            "required": ["mode", "isolate", "budget"],
+            "properties": {
+              "mode": { "const": "write" },
+              "isolate": { "const": true },
+              "budget": { "required": ["maxCalls"] }
+            }
+          }
         }
       ]
     }

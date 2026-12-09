@@ -158,6 +158,9 @@ PROVIDER_CAPABILITIES: Dict[str, Dict[str, bool]] = {
     },
 }
 STRATEGY_ALIASES = {"performance": "parallel"}
+DELEGATE_STRATEGY = "delegate"
+SUBPLAN_FILE = ".alethe/subplan.json"
+AUDIT_RESERVE_FRACTION = 0.15
 STRATEGIES: Dict[str, Dict[str, Any]] = {
     "auto": {
         "maxWorkers": MAX_WORKERS,
@@ -3061,6 +3064,8 @@ def validate_plan(
             "role",
             "reviewDiff",
             "worktreeRecipe",
+            "strategy",
+            "budget",
         }
         if unknown:
             raise PlanError(
@@ -3183,12 +3188,28 @@ def validate_plan(
             )
         role = optional_name(item.get("role"), f"worker {worker_id}.role")
         worker_why = optional_note(item.get("why"), f"worker {worker_id}.why", NOTE_LIMITS["workerWhy"])
+        worker_strategy = item.get("strategy")
+        if worker_strategy is not None and worker_strategy != DELEGATE_STRATEGY:
+            raise PlanError(f"worker {worker_id} strategy must be {DELEGATE_STRATEGY!r}")
+        worker_budget = validate_budget(item.get("budget"), f"worker {worker_id}.budget")
+        if worker_strategy == DELEGATE_STRATEGY:
+            if mode != "write":
+                raise PlanError(f"worker {worker_id} strategy delegate requires mode: write")
+            if not isolate:
+                raise PlanError(f"worker {worker_id} strategy delegate requires isolate: true")
+            if not worker_budget:
+                raise PlanError(f"worker {worker_id} strategy delegate requires budget")
+            if "maxCalls" not in worker_budget:
+                raise PlanError(f"worker {worker_id} strategy delegate budget requires maxCalls")
         tier_note = None
         if (mode == "write" and tier == "strong" and role not in STRONG_ROLES
+                and worker_strategy != DELEGATE_STRATEGY
                 and not allow_strong and not re.search(r"\buser\b", worker_why or "", re.IGNORECASE)):
             tier = "standard"
             tier_note = "strong reserved for review and fixes; ran on standard"
         resume = optional_name(item.get("resume"), f"worker {worker_id}.resume")
+        if worker_strategy == DELEGATE_STRATEGY and resume:
+            raise PlanError(f"worker {worker_id} strategy delegate cannot combine with resume")
         if resume and isolate:
             raise PlanError(f"worker {worker_id} cannot combine resume with isolate")
         mcp = item.get("mcp", False)
@@ -3241,6 +3262,8 @@ def validate_plan(
             "pinnedModel": bool(model or effort),
             "role": role,
             "roleProviders": list(settings.get("roles", {}).get(role, [])) if role else [],
+            "strategy": worker_strategy,
+            "budget": worker_budget,
             "task": task,
             "trust": copy.deepcopy(policy["trust"]),
         }
@@ -3257,6 +3280,10 @@ def validate_plan(
         elif requested_provider == "custom":
             normalized.update(validate_custom(item, worker_id, policy["trust"]))
         chosen_provider = choose_provider(requested_provider, normalized, policy, usage, lead)
+        if worker_strategy == DELEGATE_STRATEGY and not PROVIDER_CAPABILITIES.get(chosen_provider, {}).get("resume"):
+            raise PlanError(
+                f"worker {worker_id}: {chosen_provider} cannot run strategy delegate (delegate needs resume)"
+            )
         if claude_skills and chosen_provider != "claude":
             raise PlanError(f"worker {worker_id} needs Claude skills; select Claude or remove claudeSkills")
         normalized["provider"] = chosen_provider
@@ -3314,6 +3341,90 @@ def validate_plan(
         "policy": policy,
         "workers": normalized_workers,
     }
+
+
+def split_delegate_budget(budget: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Split a delegate unit budget into (children_budget, audit_reserve)."""
+    total_calls = budget.get("maxCalls")
+    if not isinstance(total_calls, int) or isinstance(total_calls, bool) or total_calls <= 1:
+        raise PlanError("no calls left for children")
+    reserve: Dict[str, Any] = {"maxCalls": 1}
+    children: Dict[str, Any] = {"maxCalls": total_calls - 1}
+    for key in ("maxReportedTokens", "maxWallSeconds"):
+        value = budget.get(key)
+        if value is None:
+            continue
+        reserved = math.ceil(AUDIT_RESERVE_FRACTION * value)
+        remaining = value - reserved
+        if remaining < 1:
+            raise PlanError(f"no {key} left for children")
+        reserve[key] = reserved
+        children[key] = remaining
+    for key, value in budget.items():
+        if key not in ("maxCalls", "maxReportedTokens", "maxWallSeconds"):
+            children[key] = value
+    return children, reserve
+
+
+def validate_subplan(
+    raw: Any,
+    parent: Dict[str, Any],
+    available: Dict[str, Any],
+    policy: Dict[str, Any],
+    policy_path: Path,
+    base_cwd: Path,
+) -> Dict[str, Any]:
+    """Validate a sub-master subplan against the parent unit's scope, tier, and budget."""
+    if not isinstance(raw, dict):
+        raise PlanError("subplan must be a JSON object")
+    candidate = copy.deepcopy(raw)
+    candidate.pop("cwd", None)
+    raw_workers = candidate.get("workers")
+    if isinstance(raw_workers, list):
+        for item in raw_workers:
+            if isinstance(item, dict):
+                if item.get("tier") == "strong":
+                    raise PlanError(
+                        f"child worker {item.get('id', '?')} cannot use tier strong"
+                    )
+                item["cwd"] = str(base_cwd)
+    sub_budget = validate_budget(candidate.get("budget"), "subplan.budget")
+    for key, value in sub_budget.items():
+        limit = available.get(key)
+        if limit is not None and value > limit:
+            raise PlanError(
+                f"subplan budget.{key} ({value}) exceeds available ({limit})"
+            )
+    candidate["budget"] = {**available, **sub_budget}
+    plan = validate_plan(
+        candidate,
+        base_cwd / SUBPLAN_FILE,
+        policy=policy,
+        policy_path=policy_path,
+        allow_strong=False,
+    )
+    parent_allowed = (parent.get("pathGuard") or {}).get("allowed")
+    for worker in plan["workers"]:
+        if worker.get("strategy") is not None:
+            raise PlanError(
+                f"child worker {worker['id']} cannot use strategy {worker['strategy']}"
+            )
+        if worker.get("tier") == "strong":
+            raise PlanError(f"child worker {worker['id']} cannot use tier strong")
+        if not worker.get("isolate"):
+            raise PlanError(f"child worker {worker['id']} must use isolate: true")
+        if parent_allowed is not None:
+            child_allowed = (worker.get("pathGuard") or {}).get("allowed")
+            if not child_allowed:
+                raise PlanError(
+                    f"child worker {worker['id']} must set allowedPaths within parent allowedPaths"
+                )
+            for pattern in child_allowed:
+                if not matches_any(pattern, parent_allowed):
+                    raise PlanError(
+                        f"child worker {worker['id']} allowedPaths {pattern!r} is outside parent allowedPaths"
+                    )
+    return plan
 
 
 def unsafe_argument(args: Sequence[str]) -> Optional[str]:
