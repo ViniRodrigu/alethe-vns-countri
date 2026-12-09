@@ -3,6 +3,15 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 37
+
+- `leadContextWarnTokens` (default 150000): the prompt hook says when the lead's conversation is
+  that large, since every lead tool call re-reads it, and suggests `/compact` or a fresh session.
+- `leadEditGuard` (`off`, `warn`, `ask`, `deny`): the lead's edits to code files in a git checkout
+  are flagged or blocked so fixes go to workers; one-line edits, docs and scratch files pass.
+- `orchestrate.py fix <worker-id> --notes "..."` sends review findings back to the worker in its
+  own worktree with the same acceptance; a lead-family provider is rerouted when `spareLead` is on.
+
 ## 36
 
 - `policy set --spare-lead on`: the lead's own family becomes the last resort for `provider: auto`
