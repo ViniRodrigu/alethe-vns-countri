@@ -87,6 +87,17 @@ class SubplanTest(Base):
             runner.split_delegate_budget({"maxCalls": 1})
         self.assertIn("no calls left for children", str(ctx.exception))
 
+    def test_split_budget_reserves_cost(self):
+        children, reserve = runner.split_delegate_budget(
+            {"maxCalls": 4, "maxReportedCostUsd": 1.0}
+        )
+        self.assertEqual(children, {"maxCalls": 3, "maxReportedCostUsd": 0.85})
+        self.assertEqual(reserve, {"maxCalls": 1, "maxReportedCostUsd": 0.15})
+
+        with self.assertRaises(runner.PlanError) as ctx:
+            runner.split_delegate_budget({"maxCalls": 4, "maxReportedCostUsd": 0.01})
+        self.assertIn("maxReportedCostUsd", str(ctx.exception))
+
     def test_subplan_rejects(self):
         cases = [
             ("outside_allowed_paths", self._subplan([self._child(allowedPaths=["src/"])])),

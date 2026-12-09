@@ -356,6 +356,393 @@ class DelegateFlowTest(Base):
         self.assertIn("stopped on request", outcome["error"] or "")
         self.assertFalse((worker_dir / "audit-prompt.txt").exists())
 
+    def test_unit_budget_deducts_submaster_and_reserves_cost_for_audit(self):
+        subplan = self._write_subplan_fixture(
+            "cost-reserve",
+            [
+                {
+                    "id": "p1",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p1.txt"],
+                    "task": "Write p1.",
+                },
+                {
+                    "id": "p2",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p2.txt"],
+                    "task": "Write p2.",
+                },
+            ],
+            maxConcurrent=1,
+        )
+        self.set_policy(order=("claude", "codex"))
+        repo = self.init_repo("cost-reserve-repo")
+        plan_path = self.root / "cost-reserve.json"
+        plan_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "strategy": "economy",
+                    "budget": {"maxReportedCostUsd": 1.0},
+                    "workers": [
+                        {
+                            "id": "u-big",
+                            "provider": "claude",
+                            "mode": "write",
+                            "isolate": True,
+                            "cwd": str(repo),
+                            "allowedPaths": ["src/"],
+                            "strategy": "delegate",
+                            "tier": "strong",
+                            "budget": {
+                                "maxCalls": 4,
+                                "maxReportedTokens": 1000,
+                                "maxReportedCostUsd": 1.0,
+                                "maxWallSeconds": 100,
+                            },
+                            "task": "Implement the billing module.",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        run_dir = self.root / "cost-reserve-run"
+
+        def invocation(w, cwd, wd, *args):
+            result = wd / "result.md"
+            if w["id"] != "u-big":
+                return [
+                    sys.executable, str(FAKE_CLI), "child-write", f"src/{w['id']}.txt",
+                    "--tokens", "85", "--cost", "0.17",
+                ], True, "jsonl", result
+            if w.get("resume"):
+                return [
+                    sys.executable, str(FAKE_CLI), "delegate-ok",
+                    "--tokens", "20", "--cost", "0.02",
+                ], True, "jsonl", result
+            return [
+                sys.executable, str(FAKE_CLI), "delegate-ok",
+                "--subplan", str(subplan), "--tokens", "900", "--cost", "0.80",
+            ], True, "jsonl", result
+
+        with mock.patch.object(runner, "build_invocation", side_effect=invocation):
+            code, _, err = self.call("run", plan_path, "--run-dir", run_dir, "--policy", self.policy)
+        worker_dir = run_dir / "workers" / "u-big"
+        outcome = json.loads((worker_dir / "outcome.json").read_text(encoding="utf-8"))
+        self.assertNotEqual(code, 0, err)
+        self.assertEqual(outcome["delegate"]["childrenBudget"]["maxCalls"], 2)
+        self.assertEqual(outcome["delegate"]["childrenBudget"]["maxReportedTokens"], 85)
+        self.assertEqual(outcome["delegate"]["childrenBudget"]["maxReportedCostUsd"], 0.17)
+        self.assertEqual(outcome["delegate"]["auditReserve"]["maxReportedCostUsd"], 0.03)
+        self.assertTrue((worker_dir / "audit-prompt.txt").is_file())
+        self.assertEqual(outcome["status"], "partial")
+        p2_outcome = json.loads((worker_dir / "children" / "workers" / "p2" / "outcome.json").read_text(encoding="utf-8"))
+        self.assertEqual(p2_outcome["status"], "skipped")
+        self.assertEqual(p2_outcome["failureKind"], "budget")
+
+    def test_nested_admit_gates_on_parent_and_outer_budget(self):
+        subplan = self._write_subplan_fixture(
+            "outer-gate",
+            [
+                {
+                    "id": "p1",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p1.txt"],
+                    "task": "Write p1.",
+                },
+                {
+                    "id": "p2",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p2.txt"],
+                    "task": "Write p2.",
+                },
+            ],
+            maxConcurrent=1,
+        )
+        self.set_policy(order=("claude", "codex"))
+        repo = self.init_repo("outer-gate-repo")
+        orch = self.root / "outer-orch"
+        orch.mkdir()
+        runner.atomic_write_json(
+            orch / runner.ORCHESTRATION_BUDGET_FILE,
+            {"version": 1, "limits": {"maxCalls": 2}},
+        )
+        plan_path = self.root / "outer-gate.json"
+        plan_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "strategy": "economy",
+                    "workers": [
+                        {
+                            "id": "u-big",
+                            "provider": "claude",
+                            "mode": "write",
+                            "isolate": True,
+                            "cwd": str(repo),
+                            "allowedPaths": ["src/"],
+                            "strategy": "delegate",
+                            "tier": "strong",
+                            "budget": {"maxCalls": 10},
+                            "task": "Implement the billing module.",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        run_dir = orch / "01-wave"
+        invoked = []
+
+        def invocation(w, cwd, wd, *args):
+            invoked.append(w["id"])
+            result = wd / "result.md"
+            if w["id"] != "u-big":
+                return [sys.executable, str(FAKE_CLI), "child-write", f"src/{w['id']}.txt"], True, "jsonl", result
+            return [sys.executable, str(FAKE_CLI), "delegate-ok", "--subplan", str(subplan)], True, "jsonl", result
+
+        with mock.patch.object(runner, "build_invocation", side_effect=invocation):
+            code, _, _ = self.call("run", plan_path, "--run-dir", run_dir, "--policy", self.policy)
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("p2", invoked)
+        p2_outcome = json.loads(
+            (run_dir / "workers" / "u-big" / "children" / "workers" / "p2" / "outcome.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(p2_outcome["status"], "skipped")
+        self.assertEqual(p2_outcome["failureKind"], "budget")
+        self.assertIn("orchestration budget maxCalls 2 exhausted", p2_outcome["error"])
+
+        # Also verify parent_tracker wall-clock limit gates child admit().
+        parent_tracker = runner.BudgetTracker({"maxCalls": 5, "maxWallSeconds": 1}, max_concurrent=1, workers=1)
+        parent_tracker.started_clock -= 5.0
+        child_tracker = runner.BudgetTracker({"maxCalls": 5}, parents=[parent_tracker], parent_prefix="u/")
+        refusal, _ = child_tracker.admit("c1")
+        self.assertIn("maxWallSeconds 1 exhausted", refusal or "")
+        self.assertEqual(parent_tracker.calls, 0)
+
+    def test_retried_child_forwards_all_attempts_to_parent(self):
+        flag = self.root / "retry-pass.flag"
+        flaky_acc = {
+            "command": sys.executable,
+            "args": [
+                "-c",
+                f"from pathlib import Path; import sys; p = Path({str(flag)!r}); "
+                "first = not p.exists(); p.write_text('1'); sys.exit(1 if first else 0)",
+            ],
+        }
+        subplan = self._write_subplan_fixture(
+            "retry-child",
+            [
+                {
+                    "id": "p1",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p1.txt"],
+                    "acceptance": flaky_acc,
+                    "acceptanceRetries": 1,
+                    "task": "Write p1.",
+                }
+            ],
+            maxConcurrent=1,
+        )
+        code, err, outcome, worker_dir = self._run_delegate(
+            "retry-child",
+            "delegate-ok",
+            extra_cli_args=("--subplan", str(subplan), "--tokens", "40", "--cost", "0.04"),
+            budget={"maxCalls": 5},
+            child_invocations={
+                "p1": ["child-write", "src/p1.txt", "ok\n", "--tokens", "100", "--cost", "0.05"],
+            },
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(outcome["status"], "succeeded")
+        child_state = json.loads((worker_dir / "children" / "state.json").read_text(encoding="utf-8"))
+        parent_state = json.loads((worker_dir.parent.parent / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(child_state["budgetUsage"]["calls"], 2)
+        self.assertEqual(child_state["budgetUsage"]["reportedTokens"], 200)
+        self.assertAlmostEqual(child_state["budgetUsage"]["reportedCostUsd"], 0.10, places=6)
+        self.assertEqual(parent_state["budgetUsage"]["calls"], 4)
+        self.assertEqual(parent_state["budgetUsage"]["reportedTokens"], 280)
+        self.assertAlmostEqual(parent_state["budgetUsage"]["reportedCostUsd"], 0.18, places=6)
+
+    def test_exception_after_charged_first_does_not_double_charge(self):
+        with mock.patch.object(runner, "run_delegate_subwave", side_effect=RuntimeError("boom")):
+            code, _, outcome, worker_dir = self._run_delegate(
+                "exc-charge",
+                "delegate-ok",
+                extra_cli_args=("--tokens", "100", "--cost", "0.25"),
+            )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(outcome["status"], "failed")
+        state = json.loads((worker_dir.parent.parent / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["budgetUsage"]["calls"], 1)
+        self.assertEqual(state["budgetUsage"]["reportedTokens"], 100)
+        self.assertAlmostEqual(state["budgetUsage"]["reportedCostUsd"], 0.25, places=6)
+
+    def test_stop_during_subplan_retry_marks_stopped(self):
+        stop_file = self.root / "stop-retry-run" / runner.STOP_FILE
+        code, _, outcome, worker_dir = self._run_delegate(
+            "stop-retry",
+            "delegate-bad-scope",
+            extra_cli_args=("--stop-on-retry", str(stop_file)),
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(outcome["status"], "failed")
+        self.assertEqual(outcome["failureKind"], "stopped")
+        self.assertEqual(outcome["error"], "stopped on request")
+        state = json.loads((worker_dir.parent.parent / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "stopped")
+
+    def test_nested_failover_and_worktree_setup_respect_parent_stop(self):
+        parent_stop = self.root / "parent-stop-flag"
+        fail_and_stop_acc = {
+            "command": sys.executable,
+            "args": [
+                "-c",
+                f"from pathlib import Path; import sys; Path({str(parent_stop)!r}).write_text('stop\\n'); sys.exit(1)",
+            ],
+        }
+        subplan = self._write_subplan_fixture(
+            "nested-failover-stop",
+            [
+                {
+                    "id": "p1",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p1.txt"],
+                    "acceptance": fail_and_stop_acc,
+                    "acceptanceRetries": 1,
+                    "task": "Write p1.",
+                }
+            ],
+            maxConcurrent=1,
+        )
+        repo = self.init_repo("nested-failover-stop-repo")
+        subplan_obj = json.loads(subplan.read_text(encoding="utf-8"))
+        subplan_obj["workers"][0]["cwd"] = str(repo)
+        subplan.write_text(json.dumps(subplan_obj), encoding="utf-8")
+
+        parent_run_dir = self.root / "parent-failover-stop"
+        parent_run_dir.mkdir(parents=True)
+        children_dir = parent_run_dir / "workers" / "u" / "children"
+        parent_tracker = runner.BudgetTracker({"maxCalls": 5})
+        nested = runner.NestedRun(parent_tracker, "u", parent_run_dir, parent_stop)
+
+        def invocation(w, cwd, wd, *args):
+            return [sys.executable, str(FAKE_CLI), "child-write", "src/p1.txt"], True, "jsonl", wd / "result.md"
+
+        with mock.patch.object(runner, "build_invocation", side_effect=invocation):
+            runner.run_batch(subplan, children_dir, self.policy, None, nested=nested)
+        self.assertFalse((children_dir / "workers" / "p1.attempt-1-claude-fix").exists())
+        child_state = json.loads((children_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(child_state["budgetUsage"]["calls"], 1)
+
+        # worktreeSetup must also stop on parentStopFile.
+        setup_dir = self.root / "setup-wd"
+        setup_dir.mkdir()
+        records = runner.run_worktree_setup(
+            [{"command": sys.executable, "args": ["-c", "print('ran')"], "timeoutSeconds": 10}],
+            self.root,
+            setup_dir,
+            stop_path=self.root / "missing-stop",
+            parent_stop_path=parent_stop,
+        )
+        self.assertEqual(records, [])
+
+    def test_stop_and_clean_cover_children(self):
+        import time
+
+        orch = self.root / "orphan-orch"
+        wave = orch / "01-wave"
+        children = wave / "workers" / "u-big" / "children"
+        (wave / "workers" / "u-big").mkdir(parents=True)
+        (children / "workers" / "p1").mkdir(parents=True)
+        child_wt = self.root / "child-wt"
+        child_wt.mkdir()
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        start_time = runner.process_start_time(proc.pid)
+
+        runner.atomic_write_json(
+            wave / "state.json",
+            {
+                "version": 1,
+                "status": "running",
+                "runnerPid": 99999999,
+                "workers": {
+                    "u-big": {"id": "u-big", "provider": "claude", "status": "running", "pid": 99999998},
+                },
+            },
+        )
+        runner.atomic_write_json(
+            children / "state.json",
+            {
+                "version": 1,
+                "status": "running",
+                "runnerPid": 99999999,
+                "workers": {
+                    "p1": {
+                        "id": "p1",
+                        "provider": "claude",
+                        "status": "running",
+                        "pid": proc.pid,
+                        "processStartTime": start_time,
+                        "worktree": str(child_wt),
+                    },
+                },
+            },
+        )
+
+        payload = runner.stop_payload(orch)
+        self.assertIn(str(children), payload["stopping"])
+        proc.wait(timeout=10)
+        child_state = json.loads((children / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(child_state["status"], "interrupted")
+        self.assertEqual(child_state["workers"]["p1"]["status"], "interrupted")
+
+        self.assertEqual(runner.cleanup_refusal(orch, time.time() + 100, []), "unfinished wave")
+
+        runner.atomic_write_json(
+            wave / "state.json",
+            {
+                "version": 1,
+                "status": "done",
+                "workers": {"u-big": {"id": "u-big", "provider": "claude", "status": "succeeded"}},
+            },
+        )
+        runner.atomic_write_json(
+            children / "state.json",
+            {
+                "version": 1,
+                "status": "done",
+                "workers": {
+                    "p1": {
+                        "id": "p1",
+                        "provider": "claude",
+                        "status": "succeeded",
+                        "worktree": str(child_wt),
+                    }
+                },
+            },
+        )
+        self.assertEqual(runner.cleanup_refusal(orch, time.time() + 100, []), "open worktree")
+
 
 if __name__ == "__main__":
     unittest.main()

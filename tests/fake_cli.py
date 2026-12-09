@@ -104,25 +104,76 @@ def main() -> int:
         )
         return 0
     if mode == "child-write":
-        target = Path(sys.argv[2])
-        content = sys.argv[3] if len(sys.argv) > 3 else "child content\n"
+        positional = []
+        input_tokens = 15
+        output_tokens = 8
+        total_cost = None
+        sleep_s = 0.0
+        extra_args = sys.argv[2:]
+        i = 0
+        while i < len(extra_args):
+            arg = extra_args[i]
+            if arg == "--tokens" and i + 1 < len(extra_args):
+                input_tokens = int(extra_args[i + 1])
+                output_tokens = 0
+                i += 2
+            elif arg == "--cost" and i + 1 < len(extra_args):
+                total_cost = float(extra_args[i + 1])
+                i += 2
+            elif arg == "--sleep" and i + 1 < len(extra_args):
+                sleep_s = float(extra_args[i + 1])
+                i += 2
+            else:
+                positional.append(arg)
+                i += 1
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        target = Path(positional[0])
+        content = positional[1] if len(positional) > 1 else "child content\n"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        print(
-            json.dumps(
-                {
-                    "type": "result",
-                    "subtype": "success",
-                    "is_error": False,
-                    "result": f"STATUS: DONE\nSUMMARY: wrote {target.as_posix()}",
-                    "session_id": f"sess-child-{target.stem}",
-                    "usage": {"input_tokens": 15, "output_tokens": 8},
-                }
-            )
-        )
+        payload = {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": f"STATUS: DONE\nSUMMARY: wrote {target.as_posix()}",
+            "session_id": f"sess-child-{target.stem}",
+            "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+        }
+        if total_cost is not None:
+            payload["total_cost_usd"] = total_cost
+        print(json.dumps(payload))
         return 0
     if mode in ("delegate-ok", "delegate-bad-scope", "delegate-twice", "delegate-blocked"):
+        extra_args = sys.argv[2:]
+        input_tokens = 30
+        output_tokens = 15
+        total_cost = None
+        subplan_src = None
+        stop_on_retry = None
+        i = 0
+        while i < len(extra_args):
+            arg = extra_args[i]
+            if arg == "--subplan" and i + 1 < len(extra_args):
+                subplan_src = Path(extra_args[i + 1])
+                i += 2
+            elif arg == "--tokens" and i + 1 < len(extra_args):
+                input_tokens = int(extra_args[i + 1])
+                output_tokens = 0
+                i += 2
+            elif arg == "--cost" and i + 1 < len(extra_args):
+                total_cost = float(extra_args[i + 1])
+                i += 2
+            elif arg == "--stop-on-retry" and i + 1 < len(extra_args):
+                stop_on_retry = Path(extra_args[i + 1])
+                i += 2
+            else:
+                i += 1
+        is_retry = "subplan" in prompt.lower() and "rejected" in prompt.lower()
         is_audit = "audit" in prompt.lower() and "subplan" not in prompt.lower()
+        if is_retry and stop_on_retry is not None:
+            stop_on_retry.write_text("stop\n", encoding="utf-8")
+            time.sleep(1.5)
         if mode == "delegate-ok" and is_audit:
             text = "STATUS: DONE\nSUMMARY: audited and consolidated"
         elif mode == "delegate-blocked" and is_audit:
@@ -130,12 +181,6 @@ def main() -> int:
         elif mode == "delegate-twice" and is_audit:
             text = "STATUS: DELEGATE\nSUMMARY: requesting a second sub-wave"
         else:
-            subplan_src = None
-            extra_args = sys.argv[2:]
-            for index, arg in enumerate(extra_args):
-                if arg == "--subplan" and index + 1 < len(extra_args):
-                    subplan_src = Path(extra_args[index + 1])
-                    break
             if subplan_src is not None:
                 subplan = json.loads(subplan_src.read_text(encoding="utf-8"))
             else:
@@ -163,9 +208,11 @@ def main() -> int:
             "subtype": "success",
             "is_error": False,
             "result": text,
-            "usage": {"input_tokens": 30, "output_tokens": 15},
+            "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
         }
-        if "--no-session" not in sys.argv[2:]:
+        if total_cost is not None:
+            payload["total_cost_usd"] = total_cost
+        if "--no-session" not in extra_args:
             payload["session_id"] = f"sess-{mode}"
         print(json.dumps(payload))
         return 0

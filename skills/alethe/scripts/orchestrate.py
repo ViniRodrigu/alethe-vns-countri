@@ -3434,10 +3434,49 @@ def split_delegate_budget(budget: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[
             raise PlanError(f"no {key} left for children")
         reserve[key] = reserved
         children[key] = remaining
+    max_cost = budget.get("maxReportedCostUsd")
+    if max_cost is not None:
+        reserved_cost = math.ceil(round(AUDIT_RESERVE_FRACTION * max_cost * 100, 6)) / 100
+        remaining_cost = round(max_cost - reserved_cost, 6)
+        if remaining_cost < 0.01:
+            raise PlanError("no maxReportedCostUsd left for children")
+        reserve["maxReportedCostUsd"] = reserved_cost
+        children["maxReportedCostUsd"] = remaining_cost
     for key, value in budget.items():
-        if key not in ("maxCalls", "maxReportedTokens", "maxWallSeconds"):
+        if key not in ("maxCalls", "maxReportedTokens", "maxWallSeconds", "maxReportedCostUsd"):
             children[key] = value
     return children, reserve
+
+
+def remaining_delegate_budget(budget: Dict[str, Any], unit_tracker: "BudgetTracker") -> Dict[str, Any]:
+    """Return the unit budget left after spent calls, tokens, cost, and elapsed wall seconds."""
+    with unit_tracker.lock:
+        spent_calls = unit_tracker.calls
+        spent_tokens = unit_tracker.reported_tokens if unit_tracker.tokens_seen else 0
+        spent_cost = unit_tracker.reported_cost if unit_tracker.cost_seen else 0.0
+        elapsed = time.monotonic() - unit_tracker.started_clock
+    remaining = dict(budget)
+    if "maxCalls" in remaining:
+        left = remaining["maxCalls"] - spent_calls
+        if left <= 1:
+            raise PlanError("no calls left for children")
+        remaining["maxCalls"] = left
+    if "maxReportedTokens" in remaining:
+        left = remaining["maxReportedTokens"] - spent_tokens
+        if left < 2:
+            raise PlanError("no maxReportedTokens left for children")
+        remaining["maxReportedTokens"] = left
+    if "maxWallSeconds" in remaining:
+        left = math.floor(remaining["maxWallSeconds"] - elapsed)
+        if left < 2:
+            raise PlanError("no maxWallSeconds left for children")
+        remaining["maxWallSeconds"] = left
+    if "maxReportedCostUsd" in remaining:
+        left = round(remaining["maxReportedCostUsd"] - spent_cost, 6)
+        if left < 0.02:
+            raise PlanError("no maxReportedCostUsd left for children")
+        remaining["maxReportedCostUsd"] = left
+    return remaining
 
 
 def validate_subplan(
@@ -4889,22 +4928,24 @@ def run_step_commands(
     environment: Optional[Dict[str, str]] = None,
     registry: Optional["ProcessRegistry"] = None,
     stop_path: Optional[Path] = None,
+    parent_stop_path: Optional[Path] = None,
     tracker: Optional["BudgetTracker"] = None,
+    unit_tracker: Optional["BudgetTracker"] = None,
 ) -> List[Dict[str, Any]]:
     """Run command steps in order; a failure is recorded and never stops the caller."""
     env = acceptance_environment() if environment is None else environment
+    stop_paths = [path for path in (stop_path, parent_stop_path) if path is not None]
     records: List[Dict[str, Any]] = []
     with log_path.open("wb", buffering=0) as log_file:
         for step in steps:
-            if (stop_path is not None and stop_path.exists()) or (registry is not None and registry.stopping):
+            if any(path.exists() for path in stop_paths) or (registry is not None and registry.stopping):
                 break
             step_timeout: float = step["timeoutSeconds"]
-            if tracker is not None:
-                remaining_wall = tracker.remaining_wall()
-                if remaining_wall is not None:
-                    if remaining_wall <= 0:
-                        break
-                    step_timeout = min(step_timeout, remaining_wall)
+            remaining_wall = _min_remaining_wall(tracker, unit_tracker)
+            if remaining_wall is not None:
+                if remaining_wall <= 0:
+                    break
+                step_timeout = min(step_timeout, remaining_wall)
             record: Dict[str, Any] = {"command": [step["command"], *step["args"]], "exitCode": None, "timedOut": False}
             process: Optional[subprocess.Popen] = None
             registered = False
@@ -4916,7 +4957,7 @@ def run_step_commands(
                     registered = True
                 deadline = time.monotonic() + step_timeout
                 while True:
-                    if (stop_path is not None and stop_path.exists()) or (registry is not None and registry.stopping):
+                    if any(path.exists() for path in stop_paths) or (registry is not None and registry.stopping):
                         stop_process_tree(process)
                         record["stopped"] = True
                         break
@@ -4958,7 +4999,9 @@ def run_worktree_setup(
     trust: Optional[Dict[str, Any]] = None,
     registry: Optional["ProcessRegistry"] = None,
     stop_path: Optional[Path] = None,
+    parent_stop_path: Optional[Path] = None,
     tracker: Optional["BudgetTracker"] = None,
+    unit_tracker: Optional["BudgetTracker"] = None,
 ) -> List[Dict[str, Any]]:
     """Run worktree setup commands in order before the worker starts; failures are recorded and do not stop it."""
     return run_step_commands(
@@ -4968,7 +5011,9 @@ def run_worktree_setup(
         environment=worker_environment("custom", trust),
         registry=registry,
         stop_path=stop_path,
+        parent_stop_path=parent_stop_path,
         tracker=tracker,
+        unit_tracker=unit_tracker,
     )
 
 
@@ -5188,10 +5233,14 @@ class BudgetTracker:
         workers: int = 1,
         state: Optional[BatchState] = None,
         forward: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        parents: Sequence["BudgetTracker"] = (),
+        parent_prefix: str = "",
     ) -> None:
         self.budget = budget
         self.state = state
         self.forward = forward
+        self.parents: Tuple[BudgetTracker, ...] = tuple(parent for parent in parents if parent is not None)
+        self.parent_prefix = parent_prefix
         self.outer_limits: Dict[str, Any] = (outer or {}).get("limits", {})
         self.outer_used: Dict[str, Any] = (outer or {}).get("used", {})
         self.max_concurrent = max_concurrent
@@ -5207,11 +5256,29 @@ class BudgetTracker:
         self.reported_tokens = 0
         self.tokens_seen = False
 
+    def _parent_key(self, worker_id: str) -> str:
+        return f"{self.parent_prefix}{worker_id}" if self.parent_prefix else f"child:{id(self)}:{worker_id}"
+
+    def _all_parents(self) -> List["BudgetTracker"]:
+        seen: List[BudgetTracker] = []
+        queue = list(self.parents)
+        while queue:
+            current = queue.pop(0)
+            if current not in seen:
+                seen.append(current)
+                queue.extend(current.parents)
+        return seen
+
     def remaining_wall(self) -> Optional[float]:
+        limits = []
         limit = self.budget.get("maxWallSeconds")
-        if limit is None:
-            return None
-        return limit - (time.monotonic() - self.started_clock)
+        if limit is not None:
+            limits.append(limit - (time.monotonic() - self.started_clock))
+        for parent in self.parents:
+            parent_wall = parent.remaining_wall()
+            if parent_wall is not None:
+                limits.append(parent_wall)
+        return min(limits) if limits else None
 
     def remaining_cost(self) -> Optional[float]:
         limits = []
@@ -5223,7 +5290,7 @@ class BudgetTracker:
             limits.append(outer_limit - (number(self.outer_used.get("reportedCostUsd")) or 0) - self.reported_cost)
         return min(limits) if limits else None
 
-    def refusal(self) -> Optional[str]:
+    def _own_refusal(self) -> Optional[str]:
         max_calls = self.budget.get("maxCalls")
         if max_calls is not None and self.calls >= max_calls:
             return f"budget maxCalls {max_calls} exhausted"
@@ -5244,25 +5311,61 @@ class BudgetTracker:
             self.reported_tokens if self.tokens_seen else None,
         )
 
-    def admit(self, worker_id: str, wants_cost_cap: bool = False) -> Tuple[Optional[str], Optional[float]]:
-        with self.lock:
-            refusal = self.refusal()
-            if refusal is not None:
-                return refusal, None
-            cap = None
-            remaining = self.remaining_cost() if wants_cost_cap else None
-            if remaining is not None:
-                free = remaining - sum(self.reserved.values())
-                pending = self.workers - len(self.finished)
-                slots = max(1, min(self.max_concurrent, pending) - len(self.reserved))
-                cap = math.floor(max(0.0, free) / slots * 100) / 100
-                if cap < 0.01:
-                    return "budget maxReportedCostUsd leaves less than $0.01 for this worker", None
-                self.reserved[worker_id] = cap
-            self.calls += 1
+    def refusal(self) -> Optional[str]:
+        own = self._own_refusal()
+        if own is not None:
+            return own
+        for parent in self.parents:
+            with parent.lock:
+                parent_refusal = parent.refusal()
+            if parent_refusal is not None:
+                return parent_refusal
+        return None
+
+    def _free_cost_locked(self) -> Optional[float]:
+        remaining = self.remaining_cost()
+        return remaining - sum(self.reserved.values()) if remaining is not None else None
+
+    def _commit_admit_locked(self, worker_id: str, cap: Optional[float], *, track_worker: bool = True) -> None:
+        if cap is not None:
+            self.reserved[worker_id] = cap
+        self.calls += 1
+        if track_worker:
+            self.finished.discard(worker_id)
             self._unforwarded_calls[worker_id] = self._unforwarded_calls.get(worker_id, 0) + 1
-            if self.state is not None:
-                self.state.update_budget(self.usage_snapshot())
+        if self.state is not None:
+            self.state.update_budget(self.usage_snapshot())
+
+    def admit(self, worker_id: str, wants_cost_cap: bool = False) -> Tuple[Optional[str], Optional[float]]:
+        import contextlib
+
+        ancestors = self._all_parents()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(self.lock)
+            for parent in ancestors:
+                stack.enter_context(parent.lock)
+            for tracker in (self, *ancestors):
+                refusal = tracker._own_refusal()
+                if refusal is not None:
+                    return refusal, None
+            cap = None
+            if wants_cost_cap:
+                free_values = [
+                    value
+                    for value in (tracker._free_cost_locked() for tracker in (self, *ancestors))
+                    if value is not None
+                ]
+                if free_values:
+                    free = min(free_values)
+                    pending = self.workers - len(self.finished - {worker_id})
+                    slots = max(1, min(self.max_concurrent, pending) - len(self.reserved))
+                    cap = math.floor(max(0.0, free) / slots * 100) / 100
+                    if cap < 0.01:
+                        return "budget maxReportedCostUsd leaves less than $0.01 for this worker", None
+            self._commit_admit_locked(worker_id, cap, track_worker=True)
+            child_key = self._parent_key(worker_id)
+            for parent in ancestors:
+                parent._commit_admit_locked(child_key, cap, track_worker=False)
             return None, cap
 
     def _record_metrics(self, metrics: Dict[str, Any]) -> None:
@@ -5284,6 +5387,11 @@ class BudgetTracker:
             self._record_metrics(metrics)
             if self._unforwarded_calls.get(worker_id, 0) > 0:
                 self._unforwarded_calls[worker_id] -= 1
+        child_key = self._parent_key(worker_id)
+        for parent in self._all_parents():
+            with parent.lock:
+                parent.reserved.pop(child_key, None)
+                parent._record_metrics(metrics)
         if self.forward is not None:
             self.forward(worker_id, metrics)
 
@@ -5298,8 +5406,14 @@ class BudgetTracker:
             if self._unforwarded_calls.get(worker_id, 0) > 0:
                 self._unforwarded_calls[worker_id] -= 1
                 forward_pending = True
-        if forward_pending and self.forward is not None:
-            self.forward(worker_id, metrics)
+        if forward_pending:
+            child_key = self._parent_key(worker_id)
+            for parent in self._all_parents():
+                with parent.lock:
+                    parent.reserved.pop(child_key, None)
+                    parent._record_metrics(metrics)
+            if self.forward is not None:
+                self.forward(worker_id, metrics)
 
     def usage_snapshot(self) -> Dict[str, Any]:
         return {
@@ -5314,14 +5428,75 @@ class BudgetTracker:
             return self.usage_snapshot()
 
 
+def _min_remaining_wall(*trackers: Optional[BudgetTracker]) -> Optional[float]:
+    walls = [tracker.remaining_wall() for tracker in trackers if tracker is not None]
+    known = [wall for wall in walls if wall is not None]
+    return min(known) if known else None
+
+
+def _admit_with_unit(
+    tracker: BudgetTracker,
+    unit_tracker: Optional[BudgetTracker],
+    worker_id: str,
+    wants_cost_cap: bool,
+) -> Tuple[Optional[str], Optional[float]]:
+    if unit_tracker is None:
+        return tracker.admit(worker_id, wants_cost_cap)
+    import contextlib
+
+    tracker_ancestors = tracker._all_parents()
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(tracker.lock)
+        for parent in tracker_ancestors:
+            stack.enter_context(parent.lock)
+        stack.enter_context(unit_tracker.lock)
+        for item in (tracker, *tracker_ancestors, unit_tracker):
+            refusal = item._own_refusal()
+            if refusal is not None:
+                return refusal, None
+        cap: Optional[float] = None
+        if wants_cost_cap:
+            caps = []
+            tracker_free = [
+                value
+                for value in (item._free_cost_locked() for item in (tracker, *tracker_ancestors))
+                if value is not None
+            ]
+            if tracker_free:
+                pending = tracker.workers - len(tracker.finished - {worker_id})
+                slots = max(1, min(tracker.max_concurrent, pending) - len(tracker.reserved))
+                caps.append(math.floor(max(0.0, min(tracker_free)) / slots * 100) / 100)
+            unit_free = unit_tracker._free_cost_locked()
+            if unit_free is not None:
+                caps.append(math.floor(max(0.0, unit_free) * 100) / 100)
+            if caps:
+                cap = min(caps)
+                if cap < 0.01:
+                    return "budget maxReportedCostUsd leaves less than $0.01 for this worker", None
+        tracker._commit_admit_locked(worker_id, cap, track_worker=True)
+        child_key = tracker._parent_key(worker_id)
+        for parent in tracker_ancestors:
+            parent._commit_admit_locked(child_key, cap, track_worker=False)
+        unit_tracker._commit_admit_locked(worker_id, cap, track_worker=True)
+        return None, cap
+
+
 class NestedRun:
     """Links a sub-wave run_batch to the parent unit's budget, run folder and STOP file."""
 
-    def __init__(self, parent_tracker: BudgetTracker, parent_worker_id: str, parent_run_dir: Path, stop_file: Path) -> None:
+    def __init__(
+        self,
+        parent_tracker: BudgetTracker,
+        parent_worker_id: str,
+        parent_run_dir: Path,
+        stop_file: Path,
+        unit_tracker: Optional[BudgetTracker] = None,
+    ) -> None:
         self.parent_tracker = parent_tracker
         self.parent_worker_id = parent_worker_id
         self.parent_run_dir = parent_run_dir
         self.stop_file = stop_file
+        self.unit_tracker = unit_tracker
 
 
 def environment_issue(*texts: Optional[str]) -> Optional[str]:
@@ -5421,7 +5596,7 @@ def run_worker_with_failover(
     while True:
         outcome = run_worker(worker, run_id if not attempt else f"{run_id}-r{attempt}", run_dir, state,
                              help_cache, help_lock, registry, tracker, checkouts)
-        if (run_dir / STOP_FILE).exists():
+        if stop_requested(run_dir, state):
             break
         if worker.get("freeProposal") and outcome.get("failureKind") in {
                 "invalid_output", "acceptance_failed", "rate_limited", "error", "timed_out"}:
@@ -5635,6 +5810,7 @@ def resume_session_turn(
     help_lock: Optional[threading.Lock] = None,
     registry: Optional[ProcessRegistry] = None,
     state: Optional[BatchState] = None,
+    unit_tracker: Optional[BudgetTracker] = None,
 ) -> Dict[str, Any]:
     """Run one resumed turn for an existing worker session, charging budget and returning turn results."""
     if not PROVIDER_CAPABILITIES.get(worker["provider"], {}).get("resume"):
@@ -5645,7 +5821,7 @@ def resume_session_turn(
         return {"status": "skipped", "reason": "stopped on request", "text": "", "sessionId": None, "metrics": {}, "changed": []}
 
     worker_id = worker["id"]
-    refusal, cost_cap = tracker.admit(worker_id, worker["provider"] == "claude")
+    refusal, cost_cap = _admit_with_unit(tracker, unit_tracker, worker_id, worker["provider"] == "claude")
     if refusal is not None:
         return {"status": "skipped", "reason": refusal, "text": "", "sessionId": None, "metrics": {}, "changed": []}
 
@@ -5665,7 +5841,7 @@ def resume_session_turn(
         turn_stderr = worker_dir / f"{tag}-stderr.log"
         (worker_dir / f"{tag}-prompt.txt").write_text(prompt, encoding="utf-8")
         turn_timeout = worker["timeoutSeconds"]
-        remaining_wall = tracker.remaining_wall()
+        remaining_wall = _min_remaining_wall(tracker, unit_tracker)
         if remaining_wall is not None:
             turn_timeout = max(1, int(min(turn_timeout, remaining_wall)))
         turn_args, stdin_prompt, output_format, turn_result_path = build_invocation(
@@ -5733,6 +5909,8 @@ def resume_session_turn(
         }
     finally:
         tracker.charge(worker_id, turn_metrics)
+        if unit_tracker is not None:
+            unit_tracker.charge(worker_id, turn_metrics)
 
 
 def _validate_extracted_subplan(
@@ -5798,12 +5976,14 @@ def run_delegate_subwave(
     run_dir: Path,
     tracker: BudgetTracker,
     policy_path: Path,
+    *,
+    unit_tracker: Optional[BudgetTracker] = None,
 ) -> Dict[str, Any]:
     """Run the child sub-wave for a delegate unit and apply accepted child patches."""
     children_dir = worker_dir / "children"
     parent_state = read_optional_json(run_dir / "state.json")
     allow_low_quota = bool(isinstance(parent_state, dict) and parent_state.get("allowLowQuota"))
-    nested = NestedRun(tracker, worker["id"], run_dir, run_dir / STOP_FILE)
+    nested = NestedRun(tracker, worker["id"], run_dir, run_dir / STOP_FILE, unit_tracker=unit_tracker)
     run_batch(
         worktree / SUBPLAN_FILE,
         children_dir,
@@ -5992,14 +6172,23 @@ def run_worker(
         except (OSError, PlanError) as error:
             tracker.finish(worker_id, {})
             return settle(status="failed", failureKind="error", error=str(error))
-    refusal, cost_cap = tracker.admit(worker_id, worker["provider"] == "claude")
+    is_delegate = worker.get("strategy") == DELEGATE_STRATEGY
+    unit_tracker = (
+        BudgetTracker(worker["budget"], max_concurrent=1, workers=1)
+        if is_delegate and worker.get("budget")
+        else None
+    )
+    refusal, cost_cap = _admit_with_unit(tracker, unit_tracker, worker_id, worker["provider"] == "claude")
     if refusal is not None:
         tracker.finish(worker_id, {})
+        if unit_tracker is not None:
+            unit_tracker.finish(worker_id, {})
         return settle(status="skipped", error=refusal, failureKind="budget")
 
     process: Optional[subprocess.Popen] = None
     root: Optional[Path] = None
     metrics: Dict[str, Any] = {}
+    charged_first = False
     try:
         reuse = Path(worker["reuseWorktree"]) if worker.get("reuseWorktree") else None
         creating_worktree = worker["isolate"] and not (reuse is not None and reuse.is_dir())
@@ -6007,6 +6196,7 @@ def run_worker(
             prepare_worktree(worker, run_id) if worker["isolate"] else Path(worker["cwd"]))
         outcome.update(cwd=str(cwd), worktree=str(cwd) if worker["isolate"] or cwd == reuse else None)
         if creating_worktree and worker.get("worktreeSetup"):
+            parent_stop = Path(state.value["parentStopFile"]) if state.value.get("parentStopFile") else None
             outcome["worktreeSetup"] = run_worktree_setup(
                 worker["worktreeSetup"],
                 cwd,
@@ -6014,7 +6204,9 @@ def run_worker(
                 trust=worker.get("trust"),
                 registry=registry,
                 stop_path=run_dir / STOP_FILE,
+                parent_stop_path=parent_stop,
                 tracker=tracker,
+                unit_tracker=unit_tracker,
             )
             if in_git_worktree(cwd) and not stop_requested(run_dir, state):
                 run_git(cwd, ["add", "-A"])
@@ -6024,7 +6216,7 @@ def run_worker(
             worker = {**worker, "task": apply_worker_attachments(worker, cwd, worker_dir)}
             prompt_path.write_text(worker["task"], encoding="utf-8")
         timeout = worker["timeoutSeconds"]
-        remaining_wall = tracker.remaining_wall()
+        remaining_wall = _min_remaining_wall(tracker, unit_tracker)
         if remaining_wall is not None:
             timeout = max(1, int(min(timeout, remaining_wall)))
         args, stdin_prompt, output_format, result_path = build_invocation(
@@ -6061,6 +6253,8 @@ def run_worker(
                 if root is not None:
                     checkouts.leave(root, worker_id)
                 tracker.finish(worker_id, {})
+                if unit_tracker is not None:
+                    unit_tracker.finish(worker_id, {})
                 return settle(status="skipped", error="stopped on request", failureKind="stopped")
             environment = worker_environment(worker["provider"], worker.get("trust"))
             if worker.get("freeProposal"):
@@ -6093,18 +6287,14 @@ def run_worker(
             error = "permission denied: " + ", ".join(details["permissionDenials"])
         handoff = parse_handoff(result_text)
         session_id = extract_session(values)
-        charged_first = False
         kind, reset_hint = classify_failure(status, error, stderr_path, result_text, ended == "stalled")
         if ended == "stopped":
             status, error, kind, reset_hint = "stopped", "stopped on request", "stopped", None
         scope_violations = acceptance = None
-        is_delegate = worker.get("strategy") == DELEGATE_STRATEGY
         delegate_children: List[Dict[str, Any]] = []
         delegate_blocked: List[Dict[str, str]] = list(handoff.get("blockedParts") or [])
         delegate_children_budget: Optional[Dict[str, Any]] = None
         delegate_audit_reserve: Optional[Dict[str, Any]] = None
-        if is_delegate:
-            delegate_children_budget, delegate_audit_reserve = split_delegate_budget(worker["budget"])
         if (worker["provider"] == "agy" and worker["mode"] == "write" and status == "failed"
                 and kind == "permission_denied" and ended is None and checkout_changed(cwd)):
             # agy refused a shell command but still edited files: the runner's own checks decide.
@@ -6119,16 +6309,33 @@ def run_worker(
                 del_policy = load_policy(policy_path)
             except (OSError, PlanError):
                 del_policy = dict(DEFAULT_POLICY)
-            subplan, subplan_error = _validate_extracted_subplan(
-                cwd, worker, delegate_children_budget or {}, del_policy, policy_path
-            )
             if not PROVIDER_CAPABILITIES.get(worker["provider"], {}).get("resume") or not session_id:
+                extract_subplan(cwd)
                 status, kind, reset_hint = "failed", "error", None
                 error = "delegate needs resume: sub-master produced no sessionId"
             else:
-                if subplan_error is not None:
-                    tracker.charge(worker_id, metrics)
-                    charged_first = True
+                tracker.charge(worker_id, metrics)
+                if unit_tracker is not None:
+                    unit_tracker.charge(worker_id, metrics)
+                charged_first = True
+                subplan: Optional[Dict[str, Any]] = None
+                subplan_error: Optional[str] = None
+                try:
+                    rem_budget = (
+                        remaining_delegate_budget(worker["budget"], unit_tracker)
+                        if unit_tracker is not None
+                        else worker["budget"]
+                    )
+                    delegate_children_budget, delegate_audit_reserve = split_delegate_budget(rem_budget)
+                except PlanError as budget_error:
+                    extract_subplan(cwd)
+                    status, kind, reset_hint = "failed", "budget", None
+                    error = str(budget_error)
+                else:
+                    subplan, subplan_error = _validate_extracted_subplan(
+                        cwd, worker, delegate_children_budget, del_policy, policy_path
+                    )
+                if status == "succeeded" and subplan_error is not None:
                     retry_prompt = (
                         f"Your subplan in {SUBPLAN_FILE} was rejected: {subplan_error}\n\n"
                         f"Fix {SUBPLAN_FILE} and end with STATUS: DELEGATE."
@@ -6137,63 +6344,86 @@ def run_worker(
                         worker, session_id, retry_prompt, worker_dir, run_dir, cwd, "subplan-retry",
                         tracker, del_policy,
                         help_cache=help_cache, help_lock=help_lock, registry=registry, state=state,
+                        unit_tracker=unit_tracker,
                     )
                     metrics = merge_worker_metrics(metrics, retry_turn["metrics"])
                     if retry_turn["sessionId"]:
                         session_id = retry_turn["sessionId"]
                     if retry_turn["status"] != "ok":
-                        status, kind, reset_hint = "failed", "subplan_rejected", None
-                        error = f"subplan rejected ({subplan_error}); retry failed: {retry_turn['reason']}"
-                    else:
-                        subplan, subplan_error = _validate_extracted_subplan(
-                            cwd, worker, delegate_children_budget or {}, del_policy, policy_path
-                        )
-                        if subplan_error is not None:
+                        if retry_turn["reason"] == "stopped on request" or stop_requested(run_dir, state):
+                            status, kind, reset_hint = "failed", "stopped", None
+                            error = "stopped on request"
+                        elif retry_turn["status"] == "skipped" and "budget" in str(retry_turn["reason"] or ""):
+                            status, kind, reset_hint = "failed", "budget", None
+                            error = f"subplan rejected ({subplan_error}); retry skipped: {retry_turn['reason']}"
+                        else:
                             status, kind, reset_hint = "failed", "subplan_rejected", None
-                            error = f"subplan rejected twice: {subplan_error}"
+                            error = f"subplan rejected ({subplan_error}); retry failed: {retry_turn['reason']}"
+                    else:
+                        try:
+                            rem_budget = (
+                                remaining_delegate_budget(worker["budget"], unit_tracker)
+                                if unit_tracker is not None
+                                else worker["budget"]
+                            )
+                            delegate_children_budget, delegate_audit_reserve = split_delegate_budget(rem_budget)
+                        except PlanError as budget_error:
+                            extract_subplan(cwd)
+                            status, kind, reset_hint = "failed", "budget", None
+                            error = str(budget_error)
+                        else:
+                            subplan, subplan_error = _validate_extracted_subplan(
+                                cwd, worker, delegate_children_budget, del_policy, policy_path
+                            )
+                            if subplan_error is not None:
+                                status, kind, reset_hint = "failed", "subplan_rejected", None
+                                error = f"subplan rejected twice: {subplan_error}"
                 if status == "succeeded" and subplan is not None:
-                    if not charged_first:
-                        tracker.charge(worker_id, metrics)
-                        charged_first = True
-                    subwave = run_delegate_subwave(
-                        worker, subplan, cwd, worker_dir, run_dir, tracker, policy_path
-                    )
-                    delegate_children = list(subwave.get("children") or [])
-                    if subwave.get("stopped") or stop_requested(run_dir, state):
+                    if stop_requested(run_dir, state):
                         status, kind, reset_hint = "failed", "stopped", None
                         error = "stopped on request"
                     else:
-                        audit_prompt = format_audit_prompt(delegate_children)
-                        audit_turn = resume_session_turn(
-                            worker, session_id, audit_prompt, worker_dir, run_dir, cwd, "audit",
-                            tracker, del_policy,
-                            help_cache=help_cache, help_lock=help_lock, registry=registry, state=state,
+                        subwave = run_delegate_subwave(
+                            worker, subplan, cwd, worker_dir, run_dir, tracker, policy_path,
+                            unit_tracker=unit_tracker,
                         )
-                        if audit_turn["status"] == "skipped":
-                            if audit_turn["reason"] == "stopped on request" or stop_requested(run_dir, state):
-                                status, kind, reset_hint = "failed", "stopped", None
-                                error = "stopped on request"
-                            else:
-                                status, kind, reset_hint = "failed", "budget", None
-                                error = f"audit skipped: {audit_turn['reason']}"
+                        delegate_children = list(subwave.get("children") or [])
+                        if subwave.get("stopped") or stop_requested(run_dir, state):
+                            status, kind, reset_hint = "failed", "stopped", None
+                            error = "stopped on request"
                         else:
-                            metrics = merge_worker_metrics(metrics, audit_turn["metrics"])
-                            if audit_turn["sessionId"]:
-                                session_id = audit_turn["sessionId"]
-                            if audit_turn["status"] != "ok":
-                                if stop_requested(run_dir, state):
+                            audit_prompt = format_audit_prompt(delegate_children)
+                            audit_turn = resume_session_turn(
+                                worker, session_id, audit_prompt, worker_dir, run_dir, cwd, "audit",
+                                tracker, del_policy,
+                                help_cache=help_cache, help_lock=help_lock, registry=registry, state=state,
+                                unit_tracker=unit_tracker,
+                            )
+                            if audit_turn["status"] == "skipped":
+                                if audit_turn["reason"] == "stopped on request" or stop_requested(run_dir, state):
                                     status, kind, reset_hint = "failed", "stopped", None
                                     error = "stopped on request"
                                 else:
-                                    status, kind, reset_hint = "failed", "error", None
-                                    error = f"audit turn failed: {audit_turn['reason']}"
+                                    status, kind, reset_hint = "failed", "budget", None
+                                    error = f"audit skipped: {audit_turn['reason']}"
                             else:
-                                result_text = audit_turn["text"]
-                                handoff = parse_handoff(result_text)
-                                delegate_blocked = list(handoff.get("blockedParts") or [])
-                                if handoff.get("workerStatus") == "DELEGATE":
-                                    extract_subplan(cwd)
-                                    delegate_blocked.append({"id": "audit", "reason": "pediu outra sub-onda"})
+                                metrics = merge_worker_metrics(metrics, audit_turn["metrics"])
+                                if audit_turn["sessionId"]:
+                                    session_id = audit_turn["sessionId"]
+                                if audit_turn["status"] != "ok":
+                                    if stop_requested(run_dir, state):
+                                        status, kind, reset_hint = "failed", "stopped", None
+                                        error = "stopped on request"
+                                    else:
+                                        status, kind, reset_hint = "failed", "error", None
+                                        error = f"audit turn failed: {audit_turn['reason']}"
+                                else:
+                                    result_text = audit_turn["text"]
+                                    handoff = parse_handoff(result_text)
+                                    delegate_blocked = list(handoff.get("blockedParts") or [])
+                                    if handoff.get("workerStatus") == "DELEGATE":
+                                        extract_subplan(cwd)
+                                        delegate_blocked.append({"id": "audit", "reason": "pediu outra sub-onda"})
         if worker.get("freeProposal") and status == "succeeded":
             files = extract_files(result_text)
             try:
@@ -6409,6 +6639,8 @@ def run_worker(
                 except (OSError, PlanError, KeyError):
                     pass
         tracker.finish(worker_id, {} if charged_first else metrics)
+        if unit_tracker is not None:
+            unit_tracker.finish(worker_id, {} if charged_first else metrics)
         handoff_fields = (
             {key: value for key, value in handoff.items() if key != "blockedParts"}
             if is_delegate
@@ -6456,7 +6688,9 @@ def run_worker(
             registry.remove(process)
         if root is not None:
             checkouts.leave(root, worker_id)
-        tracker.finish(worker_id, metrics)
+        tracker.finish(worker_id, {} if charged_first else metrics)
+        if unit_tracker is not None:
+            unit_tracker.finish(worker_id, {} if charged_first else metrics)
         if isinstance(error, WorktreeSeedError):
             outcome.update(worktree=str(error.worktree), cwd=str(error.worktree))
         message = str(error)
@@ -6515,12 +6749,6 @@ def orchestration_usage(folder: Path, exclude: Optional[Path] = None) -> Dict[st
             continue
         runs += 1
         add_usage(state)
-        workers_dir = child / "workers"
-        if workers_dir.is_dir():
-            for worker_dir in sorted(workers_dir.iterdir()):
-                child_state = read_optional_json(worker_dir / "children" / "state.json")
-                if isinstance(child_state, dict):
-                    add_usage(child_state)
     return {
         "runs": runs,
         "calls": calls,
@@ -6814,10 +7042,25 @@ def read_journal(folder: Optional[Path]) -> List[Dict[str, Any]]:
     return entries
 
 
+def _child_wave_dirs(run_dir: Path) -> List[Path]:
+    workers_dir = run_dir / "workers"
+    if not workers_dir.is_dir():
+        return []
+    return sorted(
+        worker_dir / "children"
+        for worker_dir in workers_dir.iterdir()
+        if worker_dir.is_dir() and (worker_dir / "children").is_dir()
+    )
+
+
 def stop_payload(folder: Path) -> Dict[str, Any]:
     running = []
     unverified = []
+    targets: List[Path] = []
     for run_dir in wave_dirs(folder):
+        targets.append(run_dir)
+        targets.extend(child for child in _child_wave_dirs(run_dir) if (child / "state.json").is_file())
+    for run_dir in targets:
         state = read_optional_json(run_dir / "state.json")
         if not isinstance(state, dict) or state.get("status") not in ("running", "interrupted"):
             continue
@@ -6836,8 +7079,9 @@ def stop_payload(folder: Path) -> Dict[str, Any]:
                 continue
             if not stop_recorded_pid(entry.get("pid"), entry.get("processStartTime")):
                 unverified.append(entry.get("pid"))
-        if effective_run_state(state)["status"] == "interrupted":
-            atomic_write_json(run_dir / "state.json", effective_run_state(state))
+        effective = effective_run_state(state)
+        if effective["status"] == "interrupted":
+            atomic_write_json(run_dir / "state.json", effective)
         running.append(str(run_dir))
     return {
         "folder": str(folder),
@@ -6857,7 +7101,8 @@ def cleanup_refusal(folder: Path, cutoff: float, protected: Sequence[Path]) -> O
            for child in folder.iterdir()):
         return "unverified wave"
     final = (*RAN_STATUSES, "skipped", "done")
-    for run in wave_dirs(folder):
+
+    def check_wave_cleanup(run: Path) -> Optional[str]:
         if linked_path(run):
             return "linked wave"
         state = read_optional_json(run / "state.json")
@@ -6890,6 +7135,20 @@ def cleanup_refusal(folder: Path, cutoff: float, protected: Sequence[Path]) -> O
                 if any(line.startswith("worktree ") and Path(line[9:]).resolve() == Path(worktree).resolve()
                        for line in registered.splitlines()):
                     return "open worktree"
+        return None
+
+    for run in wave_dirs(folder):
+        refusal = check_wave_cleanup(run)
+        if refusal:
+            return refusal
+        for children_dir in _child_wave_dirs(run):
+            if linked_path(children_dir):
+                return "linked wave"
+            if not (children_dir / "state.json").is_file():
+                return "unverified wave"
+            refusal = check_wave_cleanup(children_dir)
+            if refusal:
+                return refusal
     latest = folder.stat().st_mtime
     def unreadable(error: OSError) -> None:
         raise error
@@ -8394,14 +8653,16 @@ def run_batch(
     help_lock = threading.Lock()
     registry = ProcessRegistry()
     checkouts = CheckoutRegistry()
-    forward = None
+    parents: List[BudgetTracker] = []
+    parent_prefix = ""
     if nested is not None:
-        def forward(_worker_id: str, metrics: Dict[str, Any]) -> None:
-            with nested.parent_tracker.lock:
-                nested.parent_tracker.calls += 1
-            nested.parent_tracker.charge(nested.parent_worker_id, metrics)
+        parents.append(nested.parent_tracker)
+        if nested.unit_tracker is not None:
+            parents.append(nested.unit_tracker)
+        parent_prefix = f"{nested.parent_worker_id}/"
     tracker = BudgetTracker(
-        plan["budget"], outer, plan["maxConcurrent"], len(plan["workers"]), state, forward=forward
+        plan["budget"], outer, plan["maxConcurrent"], len(plan["workers"]), state,
+        parents=parents, parent_prefix=parent_prefix,
     )
     state.update_budget(tracker.usage())
     # Signal handlers can only be installed from the main thread; a nested sub-wave runs inside a worker thread.
