@@ -23,7 +23,7 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import handoff
@@ -4405,6 +4405,13 @@ def exit_code_of(process: subprocess.Popen) -> int:
     return process.returncode if process.returncode is not None else -1
 
 
+def stop_requested(run_dir: Path, state: Optional["BatchState"] = None) -> bool:
+    if (run_dir / STOP_FILE).exists():
+        return True
+    extra = state.value.get("parentStopFile") if state is not None else None
+    return bool(extra and Path(extra).exists())
+
+
 def watch_process(
     process: subprocess.Popen,
     worker_id: str,
@@ -4417,7 +4424,11 @@ def watch_process(
     started = time.monotonic()
     last_size = 0
     last_change = last_refresh = started
-    stop_file = stop_path or (state.path.parent / STOP_FILE if state is not None else None)
+    stop_files = [
+        p for p in (stop_path or (state.path.parent / STOP_FILE if state is not None else None),) if p is not None
+    ]
+    if state is not None and state.value.get("parentStopFile"):
+        stop_files.append(Path(state.value["parentStopFile"]))
     while True:
         remaining = timeout - (time.monotonic() - started)
         if remaining <= 0:
@@ -4425,10 +4436,10 @@ def watch_process(
             return exit_code_of(process), "timed_out"
         try:
             code = process.wait(timeout=min(POLL_SECONDS, remaining))
-            return code, "stopped" if stop_file is not None and stop_file.exists() else None
+            return code, "stopped" if any(p.exists() for p in stop_files) else None
         except subprocess.TimeoutExpired:
             pass
-        if stop_file is not None and stop_file.exists():
+        if any(p.exists() for p in stop_files):
             stop_process_tree(process)
             return exit_code_of(process), "stopped"
         now = time.monotonic()
@@ -5095,15 +5106,18 @@ class BudgetTracker:
         max_concurrent: int = 1,
         workers: int = 1,
         state: Optional[BatchState] = None,
+        forward: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ) -> None:
         self.budget = budget
         self.state = state
+        self.forward = forward
         self.outer_limits: Dict[str, Any] = (outer or {}).get("limits", {})
         self.outer_used: Dict[str, Any] = (outer or {}).get("used", {})
         self.max_concurrent = max_concurrent
         self.workers = workers
         self.finished: set = set()
         self.reserved: Dict[str, float] = {}
+        self._unforwarded_calls: Dict[str, int] = {}
         self.lock = threading.Lock()
         self.calls = 0
         self.started_clock = time.monotonic()
@@ -5165,6 +5179,7 @@ class BudgetTracker:
                     return "budget maxReportedCostUsd leaves less than $0.01 for this worker", None
                 self.reserved[worker_id] = cap
             self.calls += 1
+            self._unforwarded_calls[worker_id] = self._unforwarded_calls.get(worker_id, 0) + 1
             if self.state is not None:
                 self.state.update_budget(self.usage_snapshot())
             return None, cap
@@ -5186,14 +5201,24 @@ class BudgetTracker:
         with self.lock:
             self.reserved.pop(worker_id, None)
             self._record_metrics(metrics)
+            if self._unforwarded_calls.get(worker_id, 0) > 0:
+                self._unforwarded_calls[worker_id] -= 1
+        if self.forward is not None:
+            self.forward(worker_id, metrics)
 
     def finish(self, worker_id: str, metrics: Dict[str, Any]) -> None:
+        forward_pending = False
         with self.lock:
             if worker_id in self.finished:
                 return
             self.finished.add(worker_id)
             self.reserved.pop(worker_id, None)
             self._record_metrics(metrics)
+            if self._unforwarded_calls.get(worker_id, 0) > 0:
+                self._unforwarded_calls[worker_id] -= 1
+                forward_pending = True
+        if forward_pending and self.forward is not None:
+            self.forward(worker_id, metrics)
 
     def usage_snapshot(self) -> Dict[str, Any]:
         return {
@@ -5206,6 +5231,16 @@ class BudgetTracker:
     def usage(self) -> Dict[str, Any]:
         with self.lock:
             return self.usage_snapshot()
+
+
+class NestedRun:
+    """Links a sub-wave run_batch to the parent unit's budget, run folder and STOP file."""
+
+    def __init__(self, parent_tracker: BudgetTracker, parent_worker_id: str, parent_run_dir: Path, stop_file: Path) -> None:
+        self.parent_tracker = parent_tracker
+        self.parent_worker_id = parent_worker_id
+        self.parent_run_dir = parent_run_dir
+        self.stop_file = stop_file
 
 
 def environment_issue(*texts: Optional[str]) -> Optional[str]:
@@ -5524,7 +5559,7 @@ def resume_session_turn(
         return {"status": "skipped", "reason": "no resume", "text": "", "sessionId": None, "metrics": {}, "changed": []}
     if not session_id:
         return {"status": "skipped", "reason": "no sessionId", "text": "", "sessionId": None, "metrics": {}, "changed": []}
-    if (run_dir / STOP_FILE).exists():
+    if stop_requested(run_dir, state):
         return {"status": "skipped", "reason": "stopped on request", "text": "", "sessionId": None, "metrics": {}, "changed": []}
 
     worker_id = worker["id"]
@@ -5707,7 +5742,7 @@ def run_worker(
         state.update_worker(worker_id, outcome)
         return outcome
 
-    if (run_dir / STOP_FILE).exists():
+    if stop_requested(run_dir, state):
         tracker.finish(worker_id, {})
         return settle(status="skipped", error="stopped on request", failureKind="stopped")
     missing = [tool for tool in worker.get("requires") or [] if find_executable(tool) is None]
@@ -5760,7 +5795,7 @@ def run_worker(
                 stop_path=run_dir / STOP_FILE,
                 tracker=tracker,
             )
-            if in_git_worktree(cwd) and not (run_dir / STOP_FILE).exists():
+            if in_git_worktree(cwd) and not stop_requested(run_dir, state):
                 run_git(cwd, ["add", "-A"])
                 run_git(cwd, ["-c", "user.name=alethe", "-c", "user.email=alethe@local",
                               "commit", "--allow-empty", "-qm", "alethe: worktree setup baseline"])
@@ -5801,7 +5836,7 @@ def run_worker(
         )
         with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
             stdin_mode = subprocess.PIPE if stdin_prompt else subprocess.DEVNULL
-            if (run_dir / STOP_FILE).exists():
+            if stop_requested(run_dir, state):
                 if root is not None:
                     checkouts.leave(root, worker_id)
                 tracker.finish(worker_id, {})
@@ -5962,7 +5997,7 @@ def run_worker(
                 finalize_info = {"status": "skipped", "reason": "finalize skipped: no resume"}
             elif not session_id:
                 finalize_info = {"status": "skipped", "reason": "finalize skipped: no sessionId"}
-            elif (run_dir / STOP_FILE).exists():
+            elif stop_requested(run_dir, state):
                 finalize_info = {"status": "skipped", "reason": "finalize skipped: stopped on request"}
             else:
                 tracker.charge(worker_id, metrics)
@@ -6122,14 +6157,10 @@ def orchestration_usage(folder: Path, exclude: Optional[Path] = None) -> Dict[st
     tokens: Optional[int] = None
     if not folder.is_dir():
         return {"runs": 0, "calls": 0, "reportedCostUsd": None, "reportedTokens": None}
-    for child in sorted(folder.iterdir()):
-        if exclude is not None and child.resolve() == exclude.resolve():
-            continue
-        state = read_optional_json(child / "state.json")
-        if not isinstance(state, dict):
-            continue
-        runs += 1
-        usage = state.get("budgetUsage") if isinstance(state.get("budgetUsage"), dict) else {}
+
+    def add_usage(st: Dict[str, Any]) -> None:
+        nonlocal calls, cost, tokens
+        usage = st.get("budgetUsage") if isinstance(st.get("budgetUsage"), dict) else {}
         calls += int(number(usage.get("calls")) or 0)
         spent = number(usage.get("reportedCostUsd"))
         if spent is not None:
@@ -6137,6 +6168,21 @@ def orchestration_usage(folder: Path, exclude: Optional[Path] = None) -> Dict[st
         reported = number(usage.get("reportedTokens"))
         if reported is not None:
             tokens = (tokens or 0) + int(reported)
+
+    for child in sorted(folder.iterdir()):
+        if exclude is not None and child.resolve() == exclude.resolve():
+            continue
+        state = read_optional_json(child / "state.json")
+        if not isinstance(state, dict):
+            continue
+        runs += 1
+        add_usage(state)
+        workers_dir = child / "workers"
+        if workers_dir.is_dir():
+            for worker_dir in sorted(workers_dir.iterdir()):
+                child_state = read_optional_json(worker_dir / "children" / "state.json")
+                if isinstance(child_state, dict):
+                    add_usage(child_state)
     return {
         "runs": runs,
         "calls": calls,
@@ -7908,10 +7954,14 @@ def run_batch(
     brief: bool = False,
     raw_plan: Optional[Dict[str, Any]] = None,
     reuse_worktrees: Optional[Mapping[str, str]] = None,
+    nested: Optional[NestedRun] = None,
 ) -> int:
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
-    orchestration = requested_run_dir.parent if requested_run_dir and (requested_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
+    orchestration = (
+        None if nested is not None else
+        requested_run_dir.parent if requested_run_dir and (requested_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
+    )
     refresh_usage(policy_path)
     plan_data = raw_plan if raw_plan is not None else read_json(plan_path)
     plan = validate_plan(plan_data, plan_path.resolve(), load_policy(policy_path),
@@ -7932,12 +7982,18 @@ def run_batch(
         quota_before = saved_usage(policy_path)
     except (OSError, PlanError):
         quota_before = {}
-    run_dir = (requested_run_dir or default_run_dir()).expanduser().resolve()
+    if nested is not None:
+        expected_dir = (nested.parent_run_dir / "workers" / nested.parent_worker_id / "children").expanduser().resolve()
+        run_dir = (requested_run_dir or expected_dir).expanduser().resolve()
+        if run_dir != expected_dir:
+            raise PlanError(f"nested run_dir must be {expected_dir}, got {run_dir}")
+    else:
+        run_dir = (requested_run_dir or default_run_dir()).expanduser().resolve()
     allowed = {RUNNER_STDOUT_FILE, RUNNER_STDERR_FILE, "state.json", "plan.json"} if background else set()
     if run_dir.exists() and any(path.name not in allowed for path in run_dir.iterdir()):
         raise PlanError(f"run directory is not empty: {run_dir}")
     outer = None
-    if requested_run_dir is not None:
+    if nested is None and requested_run_dir is not None:
         limits = load_orchestration_budget(run_dir.parent)
         if limits:
             used = orchestration_usage(run_dir.parent, exclude=run_dir)
@@ -7953,7 +8009,7 @@ def run_batch(
     atomic_write_json(
         run_dir / "plan.json", plan_payload(plan, plan_path.resolve(), policy_path, dry_run=False)
     )
-    if requested_run_dir is not None and not is_temp_run_dir(run_dir):
+    if nested is None and requested_run_dir is not None and not is_temp_run_dir(run_dir):
         try:
             set_current(run_dir.parent if (run_dir.parent / ORCHESTRATION_FILE).is_file() else run_dir)
         except OSError:
@@ -7989,6 +8045,7 @@ def run_batch(
             "finishedAt": None,
             "budget": plan["budget"],
             "orchestrationBudget": outer,
+            "parentStopFile": str(nested.stop_file) if nested is not None else None,
             "workers": initial_workers,
         },
     )
@@ -7996,9 +8053,18 @@ def run_batch(
     help_lock = threading.Lock()
     registry = ProcessRegistry()
     checkouts = CheckoutRegistry()
-    tracker = BudgetTracker(plan["budget"], outer, plan["maxConcurrent"], len(plan["workers"]), state)
+    forward = None
+    if nested is not None:
+        def forward(_worker_id: str, metrics: Dict[str, Any]) -> None:
+            with nested.parent_tracker.lock:
+                nested.parent_tracker.calls += 1
+            nested.parent_tracker.charge(nested.parent_worker_id, metrics)
+    tracker = BudgetTracker(
+        plan["budget"], outer, plan["maxConcurrent"], len(plan["workers"]), state, forward=forward
+    )
     state.update_budget(tracker.usage())
-    previous_signals = install_interruption_handlers()
+    # Signal handlers can only be installed from the main thread; a nested sub-wave runs inside a worker thread.
+    previous_signals = install_interruption_handlers() if nested is None else {}
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=plan["maxConcurrent"])
     futures: List[concurrent.futures.Future] = []
     try:
@@ -8027,7 +8093,8 @@ def run_batch(
             future.cancel()
         executor.shutdown(wait=True, cancel_futures=True)
         state.finish("interrupted", {"budgetUsage": tracker.usage()})
-        print(json.dumps({"status": "interrupted", "runDir": str(run_dir)}))
+        if nested is None:
+            print(json.dumps({"status": "interrupted", "runDir": str(run_dir)}))
         return 130
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
@@ -8044,7 +8111,9 @@ def run_batch(
         pass
     budget_usage = tracker.usage()
     state.finish(status, {"budgetUsage": budget_usage})
-    if brief:
+    if nested is not None:
+        pass  # the sub-wave payload stays in <children>/state.json; the parent runner's output stays clean
+    elif brief:
         print(render_brief(build_report([run_dir], orchestration)), end="")
     else:
         print(
