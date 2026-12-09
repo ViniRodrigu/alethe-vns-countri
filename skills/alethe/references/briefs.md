@@ -27,7 +27,7 @@ In this order:
 5. How you resolved any ambiguity you noticed in the request.
 6. The checks to run, with their exact commands.
 
-A brief describes one unit, not the session's history. Point to files instead of pasting them.
+A brief describes one unit, not the session's history. Point to files instead of pasting them. If a worker needs a file outside its checkout (for example, an isolated writer running in a git worktree that cannot read external paths), list it in `attachments` instead of citing an outside path in the brief: the runner copies each attachment into `.alethe-attachments/<basename>` in an isolated worktree (excluded from diffs and `allowedPaths` checks) or inlines files under 200 KB into a non-isolated worker's prompt.
 
 The runner appends the worker contract, which ends with a `STATUS:` and a `SUMMARY:` line. Treat
 `BLOCKED` and `NEEDS_CONTEXT` as a question back: change the context, the tier or the scope before

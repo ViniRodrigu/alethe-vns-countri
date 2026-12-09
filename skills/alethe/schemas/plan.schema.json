@@ -73,6 +73,13 @@
           "items": { "type": "string", "minLength": 1 },
           "default": []
         },
+        "attachments": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string", "minLength": 1 },
+          "default": [],
+          "description": "Files outside the worker's checkout to make available to it (copied into .alethe-attachments/ for isolated workers, or inlined into the prompt for non-isolated workers)."
+        },
         "model": { "type": "string", "minLength": 1 },
         "effort": { "type": "string", "minLength": 1 },
         "tier": { "enum": ["cheap", "standard", "strong"], "default": "standard" },
@@ -143,6 +150,16 @@
           "maximum": 3,
           "default": 1,
           "description": "Automatic fix turns for an isolated writer whose acceptance check fails (0 disables)."
+        },
+        "worktreeRecipe": {
+          "type": "boolean",
+          "default": true,
+          "description": "Apply the project's .alethe/worktree.json recipe (seed paths and setup commands) when this isolated worker's worktree is created."
+        },
+        "finalize": {
+          "type": "boolean",
+          "default": true,
+          "description": "Send one short resume turn when a write worker finishes without STATUS: or SUMMARY: lines."
         },
         "reviewDiff": {
           "type": "object",

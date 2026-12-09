@@ -70,6 +70,7 @@ Agy read-only reviewers cannot run shell commands: give them the diff as a file 
 runner keeps slash expansion enabled in plan mode because agy 1.4.9 ignores `--mode plan` without
 it. Denied actions appear as `permissionDenials`; an empty denied response is a permission failure.
 Use Codex or Claude when a read-only unit needs shell commands.
+If Antigravity fails with HTTP 403 `Verify your account` (`account_verification`), open Antigravity to verify the account before retrying.
 
 ### Antigravity shell commands
 

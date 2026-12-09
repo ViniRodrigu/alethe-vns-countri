@@ -41,6 +41,11 @@ ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SAFE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 NOTE_LIMITS = {"title": 120, "why": 500, "workerWhy": 300, "note": 300}
 WORKTREE_EXCLUDE = "/.alethe/worktrees/"
+ATTACHMENTS_DIR = ".alethe-attachments"
+ATTACHMENTS_EXCLUDE = "/.alethe-attachments/"
+MAX_ATTACHMENTS = 20
+MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024
+MAX_INLINE_ATTACHMENT_BYTES = 200 * 1024
 EXCLUDE_LOCK = threading.Lock()
 RAN_STATUSES = ("succeeded", "failed", "timed_out", "stopped")
 ORCHESTRATION_FILE = "orchestration.json"
@@ -110,6 +115,10 @@ FREELLM_DIFF_INSTRUCTION = (
     "For each file you change or create, return its complete new contents in its own block "
     "that starts with a line ```file:<path> (the path exactly as listed) and ends with a line ```. "
     "Change only the listed paths. No explanations outside the blocks."
+)
+FINALIZE_PROMPT = (
+    "Your turn ended without the final handoff. Do not change files. "
+    "Reply only with the handoff: STATUS: <DONE|BLOCKED|...> and SUMMARY: listing each change or finding, as the brief asked."
 )
 PROVIDER_CAPABILITIES: Dict[str, Dict[str, bool]] = {
     "codex": {
@@ -254,6 +263,8 @@ HANDOFF_LINE = re.compile(
 )
 FAILURE_HINTS = {
     "permission_denied": "a required tool was denied; give the worker a readable diff or choose a provider/mode that supports the needed tool",
+    "incomplete": "the worker stopped after a denied action without a handoff; rerun with read/search-only instructions",
+    "account_verification": "open Antigravity and verify the account; retrying will not help until then",
     "rate_limited": "the provider hit a usage limit; ask the user whether to wait for the reset or move the unit to another provider",
     "quota_low": "its provider reached quota.stopAt before it started; ask the user whether to wait, move it or confirm --allow-low-quota",
     "auth_required": "log in to the CLI or check its subscription, then run the unit again",
@@ -282,6 +293,8 @@ ACCEPTANCE_TAIL_CHARS = 4000
 DEFAULT_ACCEPTANCE_TIMEOUT = 600
 DEFAULT_PREPARE_TIMEOUT = 300
 MAX_PREPARE_COMMANDS = 3
+MAX_WORKTREE_SETUP_COMMANDS = 5
+WORKTREE_RECIPE_FILE = ".alethe/worktree.json"
 # A tool the unit needs is missing or unreachable where the worker runs (often a provider sandbox).
 ENVIRONMENT_PROBLEM = re.compile(
     r"is not recognized as an internal or external command|n[aã]o [eé] reconhecido como um comando"
@@ -308,6 +321,7 @@ FAILURE_PATTERNS = (
     ("timed_out", re.compile(r"\bFreeLLMAPI request timed out\b")),
     ("invalid_output", re.compile(r"\bFreeLLMAPI returned an invalid, incomplete or oversized proposal\b")),
     ("environment", ENVIRONMENT_PROBLEM),
+    ("account_verification", re.compile(r"verify your account", re.I)),
     ("permission_denied", re.compile(r"permission denied|denied actions?", re.IGNORECASE)),
     (
         "model_unavailable",
@@ -341,6 +355,10 @@ Runtime contract:
   `STATUS: NEEDS_CONTEXT`, then a line `SUMMARY: <one sentence>`. Use BLOCKED or NEEDS_CONTEXT
   instead of guessing, and put what you need in the handoff.
 """.strip()
+FORMATTER_SCOPE_NOTE = (
+    "Run formatters and linters only on the files you changed "
+    "(for example with the tool's dirty/changed-files option), never on the whole repository."
+)
 
 
 class PlanError(ValueError):
@@ -1567,16 +1585,21 @@ def open_page(path: Path) -> bool:
         return False
 
 
-def worker_windows(worker: Dict[str, Any]) -> Tuple[str, ...]:
-    model = str(worker.get("model") or "").lower()
-    if worker["provider"] == "claude" and "opus" in model:
+def quota_windows_for(provider: str, model: Optional[str] = None) -> Tuple[str, ...]:
+    """Return the quota window names that a provider/model combination bills against."""
+    name = str(model or "").lower()
+    if provider == "claude" and "opus" in name:
         return (*MAIN_QUOTA_WINDOWS, "opus")
-    if worker["provider"] == "agy":
-        if "argon" in model:
+    if provider == "agy":
+        if "argon" in name:
             return (*MAIN_QUOTA_WINDOWS, "argon")
-        if model and not model.startswith(AGY_FIRST_PARTY_PREFIXES):
+        if name and not name.startswith(AGY_FIRST_PARTY_PREFIXES):
             return ("3p-5h", "3p-week")
     return MAIN_QUOTA_WINDOWS
+
+
+def worker_windows(worker: Dict[str, Any]) -> Tuple[str, ...]:
+    return quota_windows_for(worker["provider"], worker.get("model"))
 
 
 def quota_refusal(workers: Sequence[Dict[str, Any]], policy_path: Path) -> Optional[str]:
@@ -2209,8 +2232,8 @@ def resolve_model_tier(
 
 def validate_trust(raw: Any) -> Dict[str, Any]:
     raw = {} if raw is None else raw
-    if not isinstance(raw, dict) or set(raw) - {"allowUnsafe", "cwdRoots", "workerEnv"}:
-        raise PlanError("policy.trust must be an object with allowUnsafe, cwdRoots and workerEnv only")
+    if not isinstance(raw, dict) or set(raw) - {"allowUnsafe", "cwdRoots", "workerEnv", "worktreeRecipes"}:
+        raise PlanError("policy.trust must be an object with allowUnsafe, cwdRoots, workerEnv and worktreeRecipes only")
     unsafe = raw.get("allowUnsafe", False)
     if type(unsafe) is not bool:
         raise PlanError("policy.trust.allowUnsafe must be a boolean")
@@ -2221,8 +2244,24 @@ def validate_trust(raw: Any) -> Dict[str, Any]:
     if not isinstance(environment, list) or any(not isinstance(name, str)
             or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None for name in environment):
         raise PlanError("policy.trust.workerEnv must list environment variable names")
-    return {"allowUnsafe": unsafe, "cwdRoots": [str(Path(root).expanduser().resolve()) for root in roots],
-            "workerEnv": list(dict.fromkeys(environment))}
+    recipes = raw.get("worktreeRecipes", {})
+    if not isinstance(recipes, dict):
+        raise PlanError("policy.trust.worktreeRecipes must be an object mapping recipe paths to SHA-256 hashes")
+    normalized_recipes: Dict[str, str] = {}
+    for recipe_key, digest in recipes.items():
+        if not isinstance(recipe_key, str) or not recipe_key.strip() or not Path(recipe_key).expanduser().is_absolute():
+            raise PlanError("policy.trust.worktreeRecipes keys must be absolute recipe file paths")
+        if not isinstance(digest, str) or not re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", digest.strip()):
+            raise PlanError(f"policy.trust.worktreeRecipes[{recipe_key!r}] must be a SHA-256 hex digest")
+        normalized_recipes[str(Path(recipe_key).expanduser().resolve())] = digest.strip().lower().removeprefix("sha256:")
+    result = {
+        "allowUnsafe": unsafe,
+        "cwdRoots": [str(Path(root).expanduser().resolve()) for root in roots],
+        "workerEnv": list(dict.fromkeys(environment)),
+    }
+    if "worktreeRecipes" in raw:
+        result["worktreeRecipes"] = normalized_recipes
+    return result
 
 
 def validate_policy(raw: Any) -> Dict[str, Any]:
@@ -2627,9 +2666,9 @@ def validate_command(raw: Dict[str, Any], label: str) -> Tuple[str, List[str]]:
     return command, args
 
 
-def validate_prepare(raw: Any, label: str) -> List[Dict[str, Any]]:
-    if not isinstance(raw, list) or len(raw) > MAX_PREPARE_COMMANDS:
-        raise PlanError(f"{label} must be an array of at most {MAX_PREPARE_COMMANDS} commands")
+def validate_prepare(raw: Any, label: str, max_commands: int = MAX_PREPARE_COMMANDS) -> List[Dict[str, Any]]:
+    if not isinstance(raw, list) or len(raw) > max_commands:
+        raise PlanError(f"{label} must be an array of at most {max_commands} commands")
     steps = []
     for index, item in enumerate(raw):
         entry = f"{label}[{index}]"
@@ -2742,6 +2781,52 @@ def review_diff_task(worker: Dict[str, Any], cwd: Path, worker_dir: Path) -> str
             stat = stat[:max(0, len(stat) - excess)]
 
 
+def validate_attachments(
+    raw: Any,
+    worker_id: str,
+    cwd: Path,
+    isolate: bool,
+    allowed_roots: Optional[Sequence[Path]] = None,
+) -> List[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise PlanError(f"worker {worker_id} attachments must be an array")
+    if len(raw) > MAX_ATTACHMENTS:
+        raise PlanError(f"worker {worker_id} attachments may contain at most {MAX_ATTACHMENTS} files")
+    resolved: List[str] = []
+    seen_names: Dict[str, Path] = {}
+    for value in raw:
+        text = require_string(value, f"worker {worker_id}.attachments")
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            path = cwd / path
+        path = path.resolve()
+        if allowed_roots is not None and not any(is_inside(path, root) for root in allowed_roots):
+            raise PlanError(
+                f"worker {worker_id} attachment {path} is outside the allowed trust roots "
+                "(cwdRoots, plan directory, or orchestration folder)"
+            )
+        if not path.is_file():
+            raise PlanError(f"worker {worker_id} attachment does not exist: {text}")
+        size = path.stat().st_size
+        if size > MAX_ATTACHMENT_BYTES:
+            raise PlanError(f"worker {worker_id} attachment {path.name} exceeds 2 MB limit")
+        if not isolate and size >= MAX_INLINE_ATTACHMENT_BYTES:
+            raise PlanError(
+                f"worker {worker_id} attachment {path.name} is {size} bytes; "
+                f"non-isolated workers only inline attachments under 200 KB"
+            )
+        name = path.name
+        key = name.casefold()
+        if key in seen_names and seen_names[key] != path:
+            raise PlanError(f"worker {worker_id} has duplicate attachment filename: {name}")
+        if key not in seen_names:
+            seen_names[key] = path
+            resolved.append(str(path))
+    return resolved
+
+
 def validate_relative_path(value: Any, label: str) -> str:
     text = require_string(value, label).replace("\\", "/")
     path = Path(text)
@@ -2771,7 +2856,10 @@ def load_task(worker: Dict[str, Any], plan_dir: Path, orchestration: Optional[Pa
             raise PlanError(f"cannot read task file {path}: {error}") from error
         if not task:
             raise PlanError(f"task file {path} is empty")
-    return f"{task.rstrip()}\n\n{WORKER_CONTRACT}\n"
+    contract = WORKER_CONTRACT
+    if worker.get("mode") == "write":
+        contract = f"{contract}\n- {FORMATTER_SCOPE_NOTE}"
+    return f"{task.rstrip()}\n\n{contract}\n"
 
 
 def freellm_guard_errors(item: Mapping[str, Any], task_text: str) -> List[str]:
@@ -2950,6 +3038,7 @@ def validate_plan(
             "timeoutSeconds",
             "isolate",
             "seedPaths",
+            "attachments",
             "model",
             "effort",
             "tier",
@@ -2966,10 +3055,12 @@ def validate_plan(
             "forbiddenPaths",
             "acceptance",
             "acceptanceRetries",
+            "finalize",
             "requires",
             "allowCommands",
             "role",
             "reviewDiff",
+            "worktreeRecipe",
         }
         if unknown:
             raise PlanError(
@@ -3013,6 +3104,46 @@ def validate_plan(
         ]
         if seed_paths and not isolate:
             raise PlanError(f"worker {worker_id} seedPaths requires isolate")
+        attachment_roots = [
+            *cwd_roots,
+            plan_path.parent.resolve(),
+            *([orchestration.resolve()] if orchestration is not None else []),
+        ]
+        attachments = validate_attachments(
+            item.get("attachments", []), worker_id, cwd, isolate, allowed_roots=attachment_roots
+        )
+        worktree_recipe = item.get("worktreeRecipe", True)
+        if not isinstance(worktree_recipe, bool):
+            raise PlanError(f"worker {worker_id} worktreeRecipe must be a boolean")
+        recipe = load_worktree_recipe(cwd) if isolate and worktree_recipe else None
+        recipe_trusted = False
+        recipe_warning = None
+        if recipe is not None:
+            seed_paths = list(dict.fromkeys([*recipe["seedPaths"], *seed_paths]))
+            trusted_recipes = policy["trust"].get("worktreeRecipes", {})
+            if recipe["setup"]:
+                expected_hash = trusted_recipes.get(recipe["path"])
+                recipe_trusted = expected_hash == recipe["sha256"]
+                cmds = "; ".join(command_line([s["command"], *s["args"]]) for s in recipe["setup"])
+                if recipe_trusted:
+                    recipe_warning = (
+                        f"worktree recipe {WORKTREE_RECIPE_FILE}: {len(recipe['seedPaths'])} seed paths, "
+                        f"{len(recipe['setup'])} setup commands"
+                    )
+                elif expected_hash is not None:
+                    recipe_warning = (
+                        f"worktree recipe {WORKTREE_RECIPE_FILE} setup commands skipped (recipe hash changed; "
+                        f"commands: {cmds}; update policy.trust.worktreeRecipes[{recipe['path']!r}] = {recipe['sha256']!r} to allow)"
+                    )
+                else:
+                    recipe_warning = (
+                        f"worktree recipe {WORKTREE_RECIPE_FILE} setup commands not trusted and will not run "
+                        f"({cmds}; add policy.trust.worktreeRecipes[{recipe['path']!r}] = {recipe['sha256']!r} to allow)"
+                    )
+            else:
+                recipe_warning = (
+                    f"worktree recipe {WORKTREE_RECIPE_FILE}: {len(recipe['seedPaths'])} seed paths, 0 setup commands"
+                )
         path_guard = validate_path_guard(item, worker_id, mode, isolate)
         acceptance = validate_acceptance(item.get("acceptance"), worker_id, mode)
         review_diff = validate_review_diff(item.get("reviewDiff"), worker_id, mode)
@@ -3023,6 +3154,9 @@ def validate_plan(
             or not 0 <= acceptance_retries <= 3
         ):
             raise PlanError(f"worker {worker_id} acceptanceRetries must be between 0 and 3")
+        finalize = item.get("finalize", True)
+        if not isinstance(finalize, bool):
+            raise PlanError(f"worker {worker_id} finalize must be a boolean")
         requires = item.get("requires", [])
         if not isinstance(requires, list) or not all(
                 isinstance(tool, str) and SAFE_NAME_PATTERN.fullmatch(tool) and not tool.startswith("-") for tool in requires):
@@ -3081,6 +3215,13 @@ def validate_plan(
             "timeoutSeconds": timeout,
             "isolate": isolate,
             "seedPaths": seed_paths,
+            "attachments": attachments,
+            "worktreeRecipe": worktree_recipe,
+            "worktreeSetup": recipe["setup"] if recipe is not None and recipe_trusted else [],
+            "worktreeRecipeSetup": recipe["setup"] if recipe is not None else [],
+            "worktreeSetupTrusted": recipe_trusted,
+            "worktreeRecipeSummary": recipe_warning,
+            "worktreeRecipePath": recipe["path"] if recipe is not None else None,
             "model": model,
             "effort": effort,
             "tier": tier,
@@ -3092,6 +3233,7 @@ def validate_plan(
             "pathGuard": path_guard,
             "acceptance": acceptance,
             "acceptanceRetries": acceptance_retries,
+            "finalize": finalize,
             "reviewDiff": review_diff,
             "requires": requires,
             "allowCommands": allow_commands,
@@ -3131,12 +3273,13 @@ def validate_plan(
         prompt_in_argument = chosen_provider in ("agy", "kimi") or (
             chosen_provider == "custom" and normalized["promptTransport"] == "argument"
         )
-        if prompt_in_argument and len(task) > ARGUMENT_PROMPT_LIMIT:
+        effective_task = task_with_attachments_preview(task, attachments, isolate, chosen_provider)
+        if prompt_in_argument and max(len(effective_task), argument_length(effective_task)) > ARGUMENT_PROMPT_LIMIT:
             raise PlanError(
-                f"worker {worker_id} task is {len(task)} characters, but {chosen_provider} takes its prompt "
+                f"worker {worker_id} task is {len(effective_task)} characters, but {chosen_provider} takes its prompt "
                 f"as an argument limited to {ARGUMENT_PROMPT_LIMIT} here; shorten it or point to files"
             )
-        normalized["estimatedPromptTokens"] = estimated_prompt_tokens(task)
+        normalized["estimatedPromptTokens"] = estimated_prompt_tokens(effective_task)
         normalized_workers.append(normalized)
 
     budget = {**policy["budget"], **validate_budget(raw.get("budget"), "plan.budget")}
@@ -3299,6 +3442,97 @@ def reject_seed_symlinks(path: Path) -> None:
                 raise PlanError(f"seed path contains a symlink: {candidate}")
 
 
+def is_attachment_path(path: str) -> bool:
+    normalized = path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized == ATTACHMENTS_DIR or normalized.startswith(f"{ATTACHMENTS_DIR}/")
+
+
+def exclude_attachments(root: Path) -> None:
+    if not in_git_worktree(root):
+        return
+    with EXCLUDE_LOCK:
+        if git_returncode(root, ["check-ignore", "-q", f"{ATTACHMENTS_DIR}/probe"]) == 0:
+            return
+        exclude = Path(run_git(root, ["rev-parse", "--git-path", "info/exclude"]).decode().strip())
+        if not exclude.is_absolute():
+            exclude = root / exclude
+        existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as handle:
+            if existing and not existing.endswith("\n"):
+                handle.write("\n")
+            handle.write(ATTACHMENTS_EXCLUDE + "\n")
+
+
+def _unlink_if_linked(path: Path) -> None:
+    if not linked_path(path):
+        return
+    try:
+        path.unlink()
+    except OSError:
+        path.rmdir()
+
+
+def _copy_attachments_to_dir(attachments: Sequence[str], root: Path, dest_dir: Path) -> List[Path]:
+    _unlink_if_linked(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    copied: List[Path] = []
+    for raw_path in attachments:
+        src = Path(raw_path)
+        target = dest_dir / src.name
+        _unlink_if_linked(target)
+        safe_target = safe_destination(root, target)
+        if safe_target.exists():
+            safe_target.unlink()
+        shutil.copy2(src, safe_target)
+        copied.append(safe_target)
+    return copied
+
+
+def task_with_attachments_preview(
+    task: str, attachments: Sequence[str], isolate: bool, provider: str
+) -> str:
+    if not attachments:
+        return task
+    base = task.rstrip()
+    if isolate or provider == "agy":
+        notes = [f"Attached file {Path(raw).name} is at {ATTACHMENTS_DIR}/{Path(raw).name}" for raw in attachments]
+        return base + "\n\n" + "\n".join(notes) + "\n"
+    sections = []
+    for raw in attachments:
+        src = Path(raw)
+        content = src.read_text(encoding="utf-8", errors="replace")
+        sections.append(f"## Attachment: {src.name}\n\n{content.rstrip()}")
+    return base + "\n\n" + "\n\n".join(sections) + "\n"
+
+
+def apply_worker_attachments(worker: Dict[str, Any], cwd: Path, worker_dir: Optional[Path] = None) -> str:
+    attachments = worker.get("attachments") or []
+    if not attachments:
+        return worker["task"]
+    task = worker["task"].rstrip()
+    if worker["isolate"]:
+        dest_dir = cwd / ATTACHMENTS_DIR
+        _copy_attachments_to_dir(attachments, cwd, dest_dir)
+        if in_git_worktree(cwd):
+            exclude_attachments(cwd)
+        notes = [f"Attached file {Path(raw).name} is at {ATTACHMENTS_DIR}/{Path(raw).name}" for raw in attachments]
+        return task + "\n\n" + "\n".join(notes) + "\n"
+    if worker["provider"] == "agy" and worker_dir is not None:
+        dest_dir = worker_dir / ATTACHMENTS_DIR
+        copied = _copy_attachments_to_dir(attachments, worker_dir, dest_dir)
+        notes = [f"Attached file {dest.name} is at {dest}" for dest in copied]
+        return task + "\n\n" + "\n".join(notes) + "\n"
+    sections = []
+    for raw_path in attachments:
+        src = Path(raw_path)
+        content = src.read_text(encoding="utf-8", errors="replace")
+        sections.append(f"## Attachment: {src.name}\n\n{content.rstrip()}")
+    return task + "\n\n" + "\n\n".join(sections) + "\n"
+
+
 def exclude_worktrees(root: Path) -> None:
     with EXCLUDE_LOCK:
         ignored = git_returncode(root, ["check-ignore", "-q", ".alethe/worktrees/probe"]) == 0
@@ -3361,6 +3595,42 @@ def worktree_home(checkout: Path) -> Path:
     return checkout
 
 
+def worktree_recipe_path(cwd: Path) -> Path:
+    checkout = checkout_root(cwd)
+    root = worktree_home(checkout) if checkout is not None else cwd
+    return root / WORKTREE_RECIPE_FILE
+
+
+def load_worktree_recipe(cwd: Path) -> Optional[Dict[str, Any]]:
+    """Read and validate .alethe/worktree.json at the root of the worker's repository, if present."""
+    path = worktree_recipe_path(cwd).resolve()
+    if not path.exists():
+        return None
+    try:
+        raw_bytes = path.read_bytes()
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PlanError(f"cannot read {path}: {error}") from error
+    if not isinstance(raw, dict):
+        raise PlanError(f"{path} must be a JSON object")
+    unknown = set(raw) - {"seedPaths", "setup"}
+    if unknown:
+        raise PlanError(f"{path} has unknown fields: {', '.join(sorted(unknown))}")
+    seed_paths = raw.get("seedPaths", [])
+    if not isinstance(seed_paths, list):
+        raise PlanError(f"{path}.seedPaths must be an array")
+    validated_seeds = list(dict.fromkeys(
+        validate_relative_path(value, f"{path}.seedPaths") for value in seed_paths
+    ))
+    setup = validate_prepare(raw.get("setup", []), f"{path}.setup", max_commands=MAX_WORKTREE_SETUP_COMMANDS)
+    return {
+        "path": str(path),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "seedPaths": validated_seeds,
+        "setup": setup,
+    }
+
+
 def prepare_worktree(worker: Dict[str, Any], run_id: str) -> Path:
     origin = Path(worker["cwd"])
     checkout = Path(run_git(origin, ["rev-parse", "--show-toplevel"]).decode().strip()).resolve()
@@ -3375,8 +3645,13 @@ def prepare_worktree(worker: Dict[str, Any], run_id: str) -> Path:
     safe_destination(root, target)
     run_git(root, ["worktree", "add", "--detach", str(target), head])
 
+    seed_paths = list(worker.get("seedPaths") or [])
+    if worker.get("worktreeRecipe", True) and "worktreeSetup" not in worker:
+        recipe = load_worktree_recipe(origin)
+        if recipe is not None:
+            seed_paths = list(dict.fromkeys([*recipe["seedPaths"], *seed_paths]))
     try:
-        seed_worktree(checkout, target, worker["seedPaths"], root)
+        seed_worktree(checkout, target, seed_paths, root)
     except Exception as error:
         raise WorktreeSeedError(target, str(error)) from error
     return target
@@ -3659,8 +3934,8 @@ def build_invocation(
             args.append("--disable-slash-commands")
         if "--add-dir" in help_text:
             args += ["--add-dir", str(cwd)]
-            if worker.get("reviewDiff"):
-                # A diff too long for the command line is read from review.diff in the worker folder.
+            if worker.get("reviewDiff") or (worker.get("attachments") and not worker.get("isolate")):
+                # A diff or non-isolated attachment is read from the worker folder.
                 args += ["--add-dir", str(worker_dir)]
         if model:
             args += ["--model", model]
@@ -3669,6 +3944,11 @@ def build_invocation(
         if resume:
             args += ["--conversation", resume]
         task = worker["task"]
+        if mode == "read-only":
+            task += (
+                "\n\nShell commands are denied in this run; use only file reading and search tools, "
+                "and do not stop after a denial: finish the task and end with the STATUS/SUMMARY handoff."
+            )
         allowed = merged_allow_commands(worker, cwd) if mode == "write" else []
         if allowed and "--settings" in help_text:
             # Headless accept-edits denies every shell command; agy allows only exact command strings.
@@ -4203,6 +4483,7 @@ def classify_result(
     result_path: Path,
     exit_code: int,
     timed_out: bool,
+    mode: Optional[str] = None,
 ) -> Tuple[str, str, List[Any], Optional[str]]:
     stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
     values = json_values(stdout_text, output_format)
@@ -4236,6 +4517,15 @@ def classify_result(
         return "failed", text, values, error
     if not text:
         return "failed", text, values, "worker produced no final result"
+    handoff = parse_handoff(text)
+    if (
+        provider == "agy"
+        and mode == "read-only"
+        and handoff["workerStatus"] is None
+        and handoff["workerSummary"] is None
+        and extract_details(values)["permissionDenials"]
+    ):
+        return "failed", text, values, "incomplete: worker stopped after a denied action without a STATUS/SUMMARY handoff"
     return "succeeded", text, values, None
 
 
@@ -4250,9 +4540,11 @@ def capture_diff(cwd: Path, worker_dir: Path, isolated: bool) -> Tuple[Optional[
         if isolated:
             untracked = run_git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])
             paths = [
-                value.decode("utf-8", errors="surrogateescape")
+                decoded
                 for value in untracked.split(b"\0")
                 if value
+                for decoded in (value.decode("utf-8", errors="surrogateescape"),)
+                if not is_attachment_path(decoded)
             ]
             if paths:
                 run_git(cwd, ["add", "-N", "--", *paths])
@@ -4312,6 +4604,8 @@ def checkout_snapshot(root: Path, ignore: Sequence[Path] = ()) -> Optional[Dict[
         code, path = token[:2], token[3:]
         if "R" in code or "C" in code:
             index += 1
+        if is_attachment_path(path):
+            continue
         absolute = root / path
         if any(is_inside(absolute, folder) for folder in ignore):
             continue
@@ -4364,6 +4658,8 @@ def path_guard_violations(
 ) -> List[Dict[str, str]]:
     violations = []
     for path in changed_paths(before, after):
+        if is_attachment_path(path):
+            continue
         # A path is tracked unless git lists it as untracked; clean tracked files are absent from status.
         code = after.get(path) or before.get(path, "")
         existed = not code.startswith("??") and not code.startswith("A")
@@ -4388,29 +4684,95 @@ def acceptance_environment() -> Dict[str, str]:
     return environment
 
 
-def run_prepare(acceptance: Dict[str, Any], cwd: Path, worker_dir: Path) -> List[Dict[str, Any]]:
-    """Run the prepare commands in order; a failure is recorded and never stops the acceptance check."""
-    target = cwd / acceptance["cwd"] if acceptance["cwd"] else cwd
-    environment = acceptance_environment()
+def run_step_commands(
+    steps: Sequence[Dict[str, Any]],
+    target: Path,
+    log_path: Path,
+    *,
+    environment: Optional[Dict[str, str]] = None,
+    registry: Optional["ProcessRegistry"] = None,
+    stop_path: Optional[Path] = None,
+    tracker: Optional["BudgetTracker"] = None,
+) -> List[Dict[str, Any]]:
+    """Run command steps in order; a failure is recorded and never stops the caller."""
+    env = acceptance_environment() if environment is None else environment
     records: List[Dict[str, Any]] = []
-    with (worker_dir / "prepare.log").open("wb", buffering=0) as log_file:
-        for step in acceptance["prepare"]:
+    with log_path.open("wb", buffering=0) as log_file:
+        for step in steps:
+            if (stop_path is not None and stop_path.exists()) or (registry is not None and registry.stopping):
+                break
+            step_timeout: float = step["timeoutSeconds"]
+            if tracker is not None:
+                remaining_wall = tracker.remaining_wall()
+                if remaining_wall is not None:
+                    if remaining_wall <= 0:
+                        break
+                    step_timeout = min(step_timeout, remaining_wall)
             record: Dict[str, Any] = {"command": [step["command"], *step["args"]], "exitCode": None, "timedOut": False}
+            process: Optional[subprocess.Popen] = None
+            registered = False
             try:
                 launch = [*launch_command(resolve_executable(step["command"])), *step["args"]]
-                process = start_process(launch, target, subprocess.DEVNULL, log_file, subprocess.STDOUT, environment)
-                try:
-                    record["exitCode"] = process.wait(timeout=step["timeoutSeconds"])
-                except subprocess.TimeoutExpired:
-                    stop_process_tree(process)
-                    record["timedOut"] = True
-                finally:
-                    close_process_job(process)
+                process = start_process(launch, target, subprocess.DEVNULL, log_file, subprocess.STDOUT, env)
+                if registry is not None:
+                    registry.add(process)
+                    registered = True
+                deadline = time.monotonic() + step_timeout
+                while True:
+                    if (stop_path is not None and stop_path.exists()) or (registry is not None and registry.stopping):
+                        stop_process_tree(process)
+                        record["stopped"] = True
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        stop_process_tree(process)
+                        record["timedOut"] = True
+                        break
+                    try:
+                        record["exitCode"] = process.wait(timeout=min(POLL_SECONDS, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
             except (OSError, PlanError) as error:
                 record["error"] = str(error)
                 log_file.write(f"{step['command']}: {error}\n".encode("utf-8", errors="replace"))
+            finally:
+                if process is not None:
+                    close_process_job(process)
+                    if registered and registry is not None:
+                        registry.remove(process)
             records.append(record)
+            if record.get("stopped"):
+                break
     return records
+
+
+def run_prepare(acceptance: Dict[str, Any], cwd: Path, worker_dir: Path) -> List[Dict[str, Any]]:
+    """Run the prepare commands in order; a failure is recorded and never stops the acceptance check."""
+    target = cwd / acceptance["cwd"] if acceptance["cwd"] else cwd
+    return run_step_commands(acceptance["prepare"], target, worker_dir / "prepare.log")
+
+
+def run_worktree_setup(
+    steps: Sequence[Dict[str, Any]],
+    cwd: Path,
+    worker_dir: Path,
+    *,
+    trust: Optional[Dict[str, Any]] = None,
+    registry: Optional["ProcessRegistry"] = None,
+    stop_path: Optional[Path] = None,
+    tracker: Optional["BudgetTracker"] = None,
+) -> List[Dict[str, Any]]:
+    """Run worktree setup commands in order before the worker starts; failures are recorded and do not stop it."""
+    return run_step_commands(
+        steps,
+        cwd,
+        worker_dir / "worktree-setup.log",
+        environment=worker_environment("custom", trust),
+        registry=registry,
+        stop_path=stop_path,
+        tracker=tracker,
+    )
 
 
 def run_acceptance(acceptance: Dict[str, Any], cwd: Path, worker_dir: Path) -> Dict[str, Any]:
@@ -4522,6 +4884,8 @@ def classify_failure(
         return "timed_out", None
     if str(error or "").startswith("executable not found"):
         return "not_installed", None
+    if str(error or "").startswith("incomplete:"):
+        return "incomplete", None
     text = "\n".join(part for part in (error or "", tail_text(stderr_path), (result_text or "")[-4000:]) if part)
     for kind, pattern in FAILURE_PATTERNS:
         if pattern.search(text):
@@ -4693,22 +5057,31 @@ class BudgetTracker:
                 self.state.update_budget(self.usage_snapshot())
             return None, cap
 
+    def _record_metrics(self, metrics: Dict[str, Any]) -> None:
+        cost = metrics.get("totalCostUsd")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            self.cost_seen = True
+            self.reported_cost += cost
+        tokens = reported_total_tokens(metrics.get("usage"))
+        if tokens is not None:
+            self.tokens_seen = True
+            self.reported_tokens += tokens
+        if self.state is not None:
+            self.state.update_budget(self.usage_snapshot())
+
+    def charge(self, worker_id: str, metrics: Dict[str, Any]) -> None:
+        """Record a completed turn's usage and release its reservation without finishing the worker."""
+        with self.lock:
+            self.reserved.pop(worker_id, None)
+            self._record_metrics(metrics)
+
     def finish(self, worker_id: str, metrics: Dict[str, Any]) -> None:
         with self.lock:
             if worker_id in self.finished:
                 return
             self.finished.add(worker_id)
             self.reserved.pop(worker_id, None)
-            cost = metrics.get("totalCostUsd")
-            if isinstance(cost, (int, float)) and not isinstance(cost, bool):
-                self.cost_seen = True
-                self.reported_cost += cost
-            tokens = reported_total_tokens(metrics.get("usage"))
-            if tokens is not None:
-                self.tokens_seen = True
-                self.reported_tokens += tokens
-            if self.state is not None:
-                self.state.update_budget(self.usage_snapshot())
+            self._record_metrics(metrics)
 
     def usage_snapshot(self) -> Dict[str, Any]:
         return {
@@ -5003,6 +5376,21 @@ def run_worker_with_failover(
     return outcome
 
 
+def merge_worker_metrics(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
+    """Combine usage and cost metrics from an initial turn and a finalize turn."""
+    merged = copy.deepcopy(base)
+    base_cost = number(merged.get("totalCostUsd"))
+    extra_cost = number(extra.get("totalCostUsd"))
+    if base_cost is not None or extra_cost is not None:
+        merged["totalCostUsd"] = round((base_cost or 0.0) + (extra_cost or 0.0), 6)
+    base_usage = merged.get("usage") if isinstance(merged.get("usage"), dict) else {}
+    extra_usage = extra.get("usage") if isinstance(extra.get("usage"), dict) else {}
+    if base_usage or extra_usage:
+        keys = set(base_usage) | set(extra_usage)
+        merged["usage"] = {key: int(base_usage.get(key, 0)) + int(extra_usage.get(key, 0)) for key in keys}
+    return merged
+
+
 def run_worker(
     worker: Dict[str, Any],
     run_id: str,
@@ -5060,6 +5448,7 @@ def run_worker(
         "environmentIssue": None,
         "revertedFiles": None,
         "readOnlyWrites": None,
+        "finalize": None,
     }
 
     def settle(**fields: Any) -> Dict[str, Any]:
@@ -5130,9 +5519,27 @@ def run_worker(
     metrics: Dict[str, Any] = {}
     try:
         reuse = Path(worker["reuseWorktree"]) if worker.get("reuseWorktree") else None
-        cwd = reuse if reuse is not None and reuse.is_dir() else (
+        creating_worktree = worker["isolate"] and not (reuse is not None and reuse.is_dir())
+        cwd = reuse if not creating_worktree and reuse is not None else (
             prepare_worktree(worker, run_id) if worker["isolate"] else Path(worker["cwd"]))
         outcome.update(cwd=str(cwd), worktree=str(cwd) if worker["isolate"] or cwd == reuse else None)
+        if creating_worktree and worker.get("worktreeSetup"):
+            outcome["worktreeSetup"] = run_worktree_setup(
+                worker["worktreeSetup"],
+                cwd,
+                worker_dir,
+                trust=worker.get("trust"),
+                registry=registry,
+                stop_path=run_dir / STOP_FILE,
+                tracker=tracker,
+            )
+            if in_git_worktree(cwd) and not (run_dir / STOP_FILE).exists():
+                run_git(cwd, ["add", "-A"])
+                run_git(cwd, ["-c", "user.name=alethe", "-c", "user.email=alethe@local",
+                              "commit", "--allow-empty", "-qm", "alethe: worktree setup baseline"])
+        if worker.get("attachments"):
+            worker = {**worker, "task": apply_worker_attachments(worker, cwd, worker_dir)}
+            prompt_path.write_text(worker["task"], encoding="utf-8")
         timeout = worker["timeoutSeconds"]
         remaining_wall = tracker.remaining_wall()
         if remaining_wall is not None:
@@ -5192,7 +5599,8 @@ def run_worker(
             registry.remove(process)
         overlapped = checkouts.leave(root, worker_id) if root is not None else {}
         status, result_text, values, error = classify_result(
-            worker["provider"], output_format, stdout_path, result_path, exit_code, ended is not None
+            worker["provider"], output_format, stdout_path, result_path, exit_code, ended is not None,
+            mode=worker["mode"],
         )
         if ended == "stalled":
             error = f"worker printed nothing for {worker['idleTimeoutSeconds']}s"
@@ -5302,10 +5710,149 @@ def run_worker(
                 else:
                     diff_paths = []
                     if diff_path is not None:
-                        diff_paths = run_git(cwd, ["diff", "--name-only", "-z", "HEAD"]).decode(
-                            "utf-8", errors="surrogateescape"
-                        ).split("\0")
+                        diff_paths = [
+                            p
+                            for p in run_git(cwd, ["diff", "--name-only", "-z", "HEAD"]).decode(
+                                "utf-8", errors="surrogateescape"
+                            ).split("\0")
+                            if p and not is_attachment_path(p)
+                        ]
                     dirty_before = sorted(set(before).intersection(diff_paths))[:MAX_LISTED_PATHS]
+        session_id = extract_session(values)
+        finalize_info: Optional[Dict[str, Any]] = None
+        charged_first = False
+        fin_metrics: Dict[str, Any] = {}
+        needs_finalize = (
+            worker["mode"] == "write"
+            and status == "succeeded"
+            and worker.get("finalize", True)
+            and (not handoff.get("workerStatus") or not handoff.get("workerSummary"))
+        )
+        if needs_finalize:
+            if not worker["isolate"]:
+                finalize_info = {"status": "skipped", "reason": "finalize skipped: shared checkout"}
+            elif not PROVIDER_CAPABILITIES.get(worker["provider"], {}).get("resume"):
+                finalize_info = {"status": "skipped", "reason": "finalize skipped: no resume"}
+            elif not session_id:
+                finalize_info = {"status": "skipped", "reason": "finalize skipped: no sessionId"}
+            elif (run_dir / STOP_FILE).exists():
+                finalize_info = {"status": "skipped", "reason": "finalize skipped: stopped on request"}
+            else:
+                tracker.charge(worker_id, metrics)
+                charged_first = True
+                fin_refusal, fin_cost_cap = tracker.admit(worker_id, worker["provider"] == "claude")
+                if fin_refusal is not None:
+                    finalize_info = {"status": "skipped", "reason": f"finalize skipped: {fin_refusal}"}
+                else:
+                    saved_state = (status, kind, reset_hint, error)
+                    first_result_path = worker_dir / "result-first.md"
+                    fin_changed: List[str] = []
+                    try:
+                        first_result_path.write_text(
+                            result_text + ("\n" if result_text and not result_text.endswith("\n") else ""),
+                            encoding="utf-8",
+                        )
+                        if result_path.is_file():
+                            result_path.unlink()
+                        fin_root = checkout_root(cwd)
+                        fin_before = checkout_snapshot(fin_root, ignore=[run_dir]) if fin_root else None
+                        fin_worker = {**worker, "resume": session_id, "task": FINALIZE_PROMPT}
+                        fin_stdout = worker_dir / "finalize-stdout.log"
+                        fin_stderr = worker_dir / "finalize-stderr.log"
+                        (worker_dir / "finalize-prompt.txt").write_text(FINALIZE_PROMPT, encoding="utf-8")
+                        fin_timeout = worker["timeoutSeconds"]
+                        fin_remaining_wall = tracker.remaining_wall()
+                        if fin_remaining_wall is not None:
+                            fin_timeout = max(1, int(min(fin_timeout, fin_remaining_wall)))
+                        fin_args, fin_stdin_prompt, fin_output_format, fin_result_path = build_invocation(
+                            fin_worker, cwd, worker_dir, help_cache, help_lock, fin_timeout, fin_cost_cap
+                        )
+                        with fin_stdout.open("wb") as fin_out_file, fin_stderr.open("wb") as fin_err_file:
+                            fin_stdin_mode = subprocess.PIPE if fin_stdin_prompt else subprocess.DEVNULL
+                            fin_env = worker_environment(worker["provider"], worker.get("trust"))
+                            fin_proc = start_process(fin_args, cwd, fin_stdin_mode, fin_out_file, fin_err_file, fin_env)
+                            process = fin_proc
+                            registry.add(fin_proc)
+                            if fin_stdin_prompt and fin_proc.stdin is not None:
+                                feed_stdin(fin_proc.stdin, FINALIZE_PROMPT.encode("utf-8"))
+                            fin_exit_code, fin_ended = watch_process(
+                                fin_proc, worker_id, fin_timeout,
+                                None if worker["provider"] == "agy" else worker["idleTimeoutSeconds"],
+                                (fin_stdout, fin_stderr), state,
+                            )
+                            close_process_job(fin_proc)
+                            registry.remove(fin_proc)
+                            process = None
+                        fin_status, fin_text, fin_values, fin_error = classify_result(
+                            worker["provider"], fin_output_format, fin_stdout, fin_result_path,
+                            fin_exit_code, fin_ended is not None, mode=worker["mode"],
+                        )
+                        if fin_ended == "stalled":
+                            fin_error = f"worker printed nothing for {worker['idleTimeoutSeconds']}s"
+                        fin_metrics = extract_metrics(fin_values)
+                        metrics = merge_worker_metrics(metrics, fin_metrics)
+                        fin_after = checkout_snapshot(fin_root, ignore=[run_dir]) if fin_root and fin_before is not None else None
+                        fin_changed = changed_paths(fin_before, fin_after) if fin_before is not None and fin_after is not None else []
+                        if fin_status == "succeeded" and fin_text:
+                            result_text = fin_text
+                            result_path = fin_result_path
+                            handoff = parse_handoff(result_text)
+                            fin_session = extract_session(fin_values)
+                            if fin_session:
+                                session_id = fin_session
+                        else:
+                            fin_result_path.write_text(
+                                first_result_path.read_text(encoding="utf-8", errors="replace"),
+                                encoding="utf-8",
+                            )
+                        if fin_changed:
+                            if guard and guard_root is not None and guard_before is not None:
+                                guard_after = checkout_snapshot(guard_root, ignore=[run_dir])
+                                if guard_after is None:
+                                    scope_violations = [{"path": "*", "reason": "cannot snapshot the worktree after the run"}]
+                                else:
+                                    scope_violations = path_guard_violations(guard, guard_before, guard_after)
+                                if scope_violations and status == "succeeded":
+                                    status, kind, reset_hint = "failed", "scope_violation", None
+                                    error = "changed paths outside its scope: " + ", ".join(
+                                        f"{item['path']} ({item['reason']})" for item in scope_violations[:5])
+                            if prepare and status == "succeeded" and worker["isolate"]:
+                                early = checkout_snapshot(guard_root, ignore=[run_dir]) if guard_root else None
+                                if not guard or (early is not None and not path_guard_violations(guard, guard_before, early)):
+                                    outcome["prepare"] = run_prepare(worker["acceptance"], cwd, worker_dir)
+                            if worker.get("acceptance") and status == "succeeded":
+                                acceptance = run_acceptance(worker["acceptance"], cwd, worker_dir)
+                                if not acceptance["passed"]:
+                                    status, kind, reset_hint = "failed", "acceptance_failed", None
+                                    reason = acceptance["error"] or (
+                                        "timed out" if acceptance["timedOut"] else f"exited {acceptance['exitCode']}")
+                                    error = f"acceptance check {reason}"
+                                    if handoff.get("workerStatus") == "DONE":
+                                        error += " although the worker reported STATUS: DONE"
+                            diff_path, diff_error = capture_diff(cwd, worker_dir, worker["isolate"])
+                        finalize_info = {
+                            "status": fin_status,
+                            "changedFiles": fin_changed[:MAX_LISTED_PATHS],
+                            "resultFirstPath": str(first_result_path),
+                            "error": fin_error,
+                        }
+                    except Exception as fin_exc:
+                        if process is not None:
+                            stop_process_tree(process)
+                            registry.remove(process)
+                            process = None
+                        status, kind, reset_hint, error = saved_state
+                        if first_result_path.is_file():
+                            result_path.write_text(
+                                first_result_path.read_text(encoding="utf-8", errors="replace"),
+                                encoding="utf-8",
+                            )
+                        finalize_info = {
+                            "status": "error",
+                            "changedFiles": fin_changed[:MAX_LISTED_PATHS],
+                            "resultFirstPath": str(first_result_path) if first_result_path.is_file() else None,
+                            "error": str(fin_exc),
+                        }
         issue = environment_issue(error, tail_text(stderr_path, 40), result_text)
         if issue:
             outcome["environmentIssue"] = issue
@@ -5318,7 +5865,7 @@ def run_worker(
                     record_provider_limit(Path(state.value["policyPath"]), worker["provider"], needed, issue)
                 except (OSError, PlanError, KeyError):
                     pass
-        tracker.finish(worker_id, metrics)
+        tracker.finish(worker_id, fin_metrics if charged_first else metrics)
         return settle(
             status=status,
             exitCode=exit_code,
@@ -5328,7 +5875,7 @@ def run_worker(
             stderrPath=str(stderr_path),
             diffPath=str(diff_path) if diff_path else None,
             diffError=diff_error,
-            sessionId=extract_session(values),
+            sessionId=session_id,
             metrics=metrics,
             error=error,
             failureKind=kind,
@@ -5339,6 +5886,7 @@ def run_worker(
             sharedCheckoutWith=sorted(overlapped),
             scopeViolations=scope_violations,
             acceptance=acceptance,
+            finalize=finalize_info,
             **handoff,
             **details,
         )
@@ -5493,6 +6041,112 @@ def current_folder() -> Optional[Path]:
     return Path(folder)
 
 
+def current_orchestration() -> Optional[Path]:
+    folder = current_folder()
+    if folder is not None and (folder / ORCHESTRATION_FILE).is_file():
+        return folder
+    return None
+
+
+def is_temp_run_dir(path: Path) -> bool:
+    """Return True when path is an auto-generated temp run folder."""
+    try:
+        resolved = path.expanduser().resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
+    except (OSError, ValueError):
+        return False
+    return resolved.parent == temp_root and resolved.name.startswith("alethe-orchestrate-")
+
+
+def plan_cwds(raw: Any, plan_path: Path) -> List[Path]:
+    if not isinstance(raw, dict) or not isinstance(raw.get("workers"), list):
+        return []
+    cwds: List[Path] = []
+    base = plan_path.expanduser().resolve().parent
+    for worker in raw["workers"]:
+        if not isinstance(worker, dict):
+            continue
+        raw_cwd = worker.get("cwd")
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+            continue
+        try:
+            candidate = Path(raw_cwd).expanduser()
+            if not candidate.is_absolute():
+                candidate = base / candidate
+            resolved = candidate.resolve()
+        except (OSError, ValueError):
+            continue
+        if resolved not in cwds:
+            cwds.append(resolved)
+    return cwds
+
+
+def matching_orchestration(raw: Any, plan_path: Path) -> Optional[Path]:
+    """Return the most recent orchestration matching the plan's cwd, or failing that its title."""
+    home = orchestrations_home()
+    if not home.is_dir():
+        return None
+    candidates: List[Tuple[str, float, Path, Dict[str, Any]]] = []
+    for child in home.iterdir():
+        if not child.is_dir() or is_temp_run_dir(child) or not (child / ORCHESTRATION_FILE).is_file():
+            continue
+        meta = orchestration_meta(child)
+        if not meta:
+            continue
+        created = meta.get("createdAt")
+        stamp = created if isinstance(created, str) else ""
+        try:
+            mtime = child.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        candidates.append((stamp, mtime, child, meta))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    target_cwds = plan_cwds(raw, plan_path)
+    target_roots: Optional[List[Optional[Path]]] = None
+    recorded_roots: Dict[Path, Optional[Path]] = {}
+
+    def parse_cwd(meta: Dict[str, Any]) -> Tuple[bool, Optional[Path]]:
+        recorded = meta.get("cwd")
+        if not isinstance(recorded, str) or not recorded.strip():
+            return False, None
+        try:
+            return True, Path(recorded).expanduser().resolve()
+        except (OSError, ValueError):
+            return True, None
+
+    def matches_cwd(recorded_path: Path) -> bool:
+        nonlocal target_roots
+        for target in target_cwds:
+            if recorded_path == target or is_inside(target, recorded_path):
+                return True
+        if target_roots is None:
+            target_roots = [checkout_root(target) for target in target_cwds]
+        if recorded_path not in recorded_roots:
+            recorded_roots[recorded_path] = checkout_root(recorded_path)
+        recorded_root = recorded_roots[recorded_path]
+        return recorded_root is not None and any(root == recorded_root for root in target_roots if root is not None)
+
+    if target_cwds:
+        for _, _, folder, meta in candidates:
+            _, recorded_path = parse_cwd(meta)
+            if recorded_path is not None and matches_cwd(recorded_path):
+                return folder
+
+    raw_title = raw.get("title") if isinstance(raw, dict) else None
+    plan_title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+    if plan_title is not None:
+        for _, _, folder, meta in candidates:
+            if meta.get("title") != plan_title:
+                continue
+            has_cwd, recorded_path = parse_cwd(meta)
+            if not has_cwd or (recorded_path is not None and matches_cwd(recorded_path)):
+                return folder
+    return None
+
+
 def resolve_folder(raw: Optional[Path]) -> Path:
     if raw is not None:
         return raw.expanduser().resolve()
@@ -5543,6 +6197,7 @@ def new_orchestration(title: str, playbook: Optional[str], why: Optional[str], l
         "playbook": optional_name(playbook, "playbook"),
         "why": optional_note(why, "why", NOTE_LIMITS["why"]),
         "lead": lead_identity(lead),
+        "cwd": str(Path.cwd().resolve()),
         "createdAt": now_iso(),
     }
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -6502,16 +7157,20 @@ def passive_quota_text(usage: Dict[str, Any], prices: Dict[str, Any], settings: 
         windows = usage["providers"][provider]["windows"]
         labels = []
         available = []
-        for name in MAIN_QUOTA_WINDOWS:
+        names: Tuple[str, ...] = MAIN_QUOTA_WINDOWS
+        if provider == "agy":
+            names = (*MAIN_QUOTA_WINDOWS, *(key for key in ("3p-5h", "3p-week") if key in windows))
+        for name in names:
             window = windows.get(name)
             known = window is not None and not window["stale"] and not window["reset"]
             label = f"{name} {window['usedPercent']:g}%" if known else f"{name} unknown"
             stamp = timestamp(window["resetsAt"]) if known else None
             if stamp:
                 # A short window resets within hours; a longer one needs the date, not only the weekday.
-                label += stamp.astimezone().strftime(" (resets %H:%M)" if name == "5h" else " (resets %a %b %d %H:%M)")
+                label += stamp.astimezone().strftime(" (resets %H:%M)" if name.endswith("5h") else " (resets %a %b %d %H:%M)")
             labels.append(label)
-            available.append(known and not window["low"] and not window["blocked"])
+            if name in MAIN_QUOTA_WINDOWS:
+                available.append(known and not window["low"] and not window["blocked"])
         text = PASSIVE_PROVIDER_LABELS.get(provider, provider) + " " + ", ".join(labels)
         # Spare room is worth spending only on a subscription worker the user prefers; the lead's own
         # Claude is never "spare", and an API-billed provider costs money per token.
@@ -6739,9 +7398,60 @@ def pinned_provider_hint(worker: Dict[str, Any], policy: Dict[str, Any], usage: 
         return None
 
 
+WINDOWS_ABS_PATH_RE = re.compile(r'(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s"\'`<>|*?()\[\]{},;]+')
+POSIX_ABS_PATH_RE = re.compile(r'(?<![A-Za-z0-9_.:/])/[A-Za-z0-9._-]+/[A-Za-z0-9._/@-]+')
+QUOTED_ABS_PATH_RE = re.compile(r'''(["'])([A-Za-z]:[\\/][^"'\r\n]+|/[A-Za-z0-9._-]+/[^"'\r\n]+)\1''')
+
+
+def cited_outside_paths(worker: Dict[str, Any]) -> List[str]:
+    if not worker.get("cwd"):
+        return []
+    text = task_text(worker)
+    cwd_path = Path(worker["cwd"]).resolve()
+    attached = set()
+    for raw_att in worker.get("attachments") or []:
+        try:
+            attached.add(Path(raw_att).resolve())
+        except (OSError, ValueError):
+            pass
+    candidates: List[str] = []
+    masked = text
+    for match in QUOTED_ABS_PATH_RE.finditer(text):
+        candidates.append(match.group(2))
+    masked = QUOTED_ABS_PATH_RE.sub(" ", masked)
+    for pattern in (WINDOWS_ABS_PATH_RE, POSIX_ABS_PATH_RE):
+        for match in pattern.finditer(masked):
+            candidates.append(match.group(0).rstrip(".:,;)]"))
+    outside: List[str] = []
+    seen = set()
+    for raw_path in candidates:
+        if raw_path in seen:
+            continue
+        seen.add(raw_path)
+        try:
+            resolved = Path(raw_path).expanduser().resolve()
+        except (OSError, ValueError):
+            continue
+        if raw_path.startswith("/") and not resolved.exists():
+            continue
+        if is_inside(resolved, cwd_path):
+            continue
+        if resolved in attached:
+            continue
+        outside.append(raw_path)
+    return outside
+
+
 def plan_warnings(plan: Dict[str, Any], usage: Optional[Dict[str, Any]] = None) -> List[str]:
     workers = plan["workers"]
     warnings: List[str] = []
+    seen_recipes = set()
+    for worker in workers:
+        summary = worker.get("worktreeRecipeSummary")
+        recipe_path = worker.get("worktreeRecipePath")
+        if summary and recipe_path not in seen_recipes:
+            seen_recipes.add(recipe_path)
+            warnings.append(summary)
     blind = []
     for worker in workers:
         label = Path(worker["command"]).stem if worker["provider"] == "custom" else worker["provider"]
@@ -6795,6 +7505,10 @@ def plan_warnings(plan: Dict[str, Any], usage: Optional[Dict[str, Any]] = None) 
             warnings.append(
                 f"{name} writes in a checkout with uncommitted changes, so its diff will include them; "
                 "use isolate: true or commit first"
+            )
+        for cited in cited_outside_paths(worker):
+            warnings.append(
+                f"worker {name} cites {cited}, outside its checkout; an isolated worker cannot read it: add it to attachments"
             )
     return warnings
 
@@ -6967,7 +7681,8 @@ def detach_run(
                 "id": worker["id"], "provider": worker["provider"], "status": "queued",
             } for worker in plan["workers"]},
         })
-        set_current(target.parent if (target.parent / ORCHESTRATION_FILE).is_file() else target)
+        if not is_temp_run_dir(target):
+            set_current(target.parent if (target.parent / ORCHESTRATION_FILE).is_file() else target)
         process.stdin.write(b"1")
         process.stdin.close()
     except BaseException:
@@ -7051,10 +7766,11 @@ def run_batch(
     atomic_write_json(
         run_dir / "plan.json", plan_payload(plan, plan_path.resolve(), policy_path, dry_run=False)
     )
-    try:
-        set_current(run_dir.parent if (run_dir.parent / ORCHESTRATION_FILE).is_file() else run_dir)
-    except OSError:
-        pass
+    if requested_run_dir is not None and not is_temp_run_dir(run_dir):
+        try:
+            set_current(run_dir.parent if (run_dir.parent / ORCHESTRATION_FILE).is_file() else run_dir)
+        except OSError:
+            pass
     suffix = run_dir.name[-8:]
     run_id = suffix if re.fullmatch(r"[0-9a-f]{8}", suffix) else uuid.uuid4().hex[:8]
     initial_workers = {
@@ -7281,6 +7997,7 @@ def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
     for field in (
         "allowedPaths",
         "forbiddenPaths",
+        "attachments",
         "acceptance",
         "tier",
         "requires",
@@ -7365,6 +8082,16 @@ def plan_payload(
                 "mode": worker["mode"],
                 "isolate": worker["isolate"],
                 "seedPaths": worker["seedPaths"],
+                "worktreeSetup": [
+                    {
+                        "command": step["command"],
+                        "args": step["args"],
+                        "timeoutSeconds": step["timeoutSeconds"],
+                        "trusted": worker.get("worktreeSetupTrusted", False),
+                    }
+                    for step in worker.get("worktreeRecipeSetup", [])
+                ],
+                "attachments": worker.get("attachments", []),
                 "timeoutSeconds": worker["timeoutSeconds"],
                 "effectiveTimeoutSeconds": effective_timeout,
                 "promptChars": len(worker["task"]),
@@ -7385,6 +8112,10 @@ def plan_payload(
         )
     advisory = preview_usage_cost(workers, policy_path)
     workers = [{**worker, **estimate} for worker, estimate in zip(workers, advisory["workers"])]
+    try:
+        refusal = quota_refusal(plan["workers"], policy_path)
+    except (OSError, PlanError):
+        refusal = None
     return {
         "dryRun": dry_run,
         "skillVersion": skill_version(),
@@ -7411,6 +8142,7 @@ def plan_payload(
         ),
         "listPriceEstimate": {"label": advisory["label"], "asOf": advisory["asOf"]},
         "quotaForecast": advisory["quotaForecast"],
+        "quotaRefusal": refusal,
         "warnings": plan_warnings(plan, advisory_usage(policy_path)) + advisory["warnings"],
     }
 
@@ -7630,6 +8362,7 @@ def collect_run(run_dir: Path) -> Dict[str, Any]:
                 "revertedFiles": outcome.get("revertedFiles"),
                 "readOnlyWrites": outcome.get("readOnlyWrites"),
                 "dirtyBefore": outcome.get("dirtyBefore"),
+                "finalize": outcome.get("finalize"),
                 "costCapUsd": number(outcome.get("costCapUsd")),
                 "diffError": outcome.get("diffError"),
                 "mark": mark.get("mark"),
@@ -7685,6 +8418,9 @@ def concerns(worker: Dict[str, Any]) -> List[str]:
         reasons.append(f"its environment blocked it ({worker['environmentIssue'][:120]}); fix that or move only this unit")
     if worker.get("quotaError"):
         reasons.append(f"quota cache failed: {worker['quotaError']}")
+    fin = worker.get("finalize")
+    if isinstance(fin, dict) and fin.get("changedFiles"):
+        reasons.append(f"finalize turn changed files ({listed(fin['changedFiles'][:5])})")
     denials = worker["permissionDenials"]
     if denials:
         reasons.append(
@@ -8141,7 +8877,18 @@ def render_markdown(report: Dict[str, Any]) -> str:
             if worker["mark"]:
                 marked = f"Marked {worker['mark']}"
                 detail.append(marked + (f": {cell(worker['markWhy'])}." if worker["markWhy"] else "."))
+            fin = worker.get("finalize")
+            if isinstance(fin, dict) and fin.get("changedFiles"):
+                detail.append(
+                    f"Finalize turn changed {counted(len(fin['changedFiles']), 'file')}: "
+                    f"{cell(listed(fin['changedFiles'][:5]))}."
+                )
             notes = [note for note in (worker["modelNote"], worker["routingNote"], worker.get("tierNote")) if note]
+            if isinstance(fin, dict):
+                if fin.get("status") == "skipped" and fin.get("reason"):
+                    notes.append(fin["reason"])
+                elif fin.get("status") not in (None, "succeeded") and fin.get("error"):
+                    notes.append(f"finalize {fin['status']}: {fin['error']}")
             text = " ".join(detail) or "No result."
             if notes:
                 text += f" _({cell('; '.join(notes))})_"
@@ -9056,6 +9803,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raw = read_json(args.plan)
             folder = resolve_folder(None if args.into == "current" else Path(args.into))
             run_dir = next_wave_dir(folder, raw.get("phase") if isinstance(raw, dict) else None)
+        elif run_dir is None and not args._background:
+            raw = read_json(args.plan)
+            phase = raw.get("phase") if isinstance(raw, dict) else None
+            current = current_orchestration()
+            if current is not None:
+                run_dir = next_wave_dir(current, phase)
+            else:
+                matched = matching_orchestration(raw, args.plan)
+                if matched is not None:
+                    set_current(matched)
+                    run_dir = next_wave_dir(matched, phase)
+                    print(
+                        f"reusing orchestration {matched}; run 'use <folder>' to pick another",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        "warning: no current orchestration matches; writing wave to a temp folder "
+                        "(report/status of orchestrations will not see this wave). Run 'new' or 'use' first.",
+                        file=sys.stderr,
+                    )
         if args.detach:
             print(json.dumps(detach_run(args.plan, run_dir, policy_path, args.strategy, args.allow_low_quota,
                                         allow_strong=args.allow_strong)))

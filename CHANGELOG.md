@@ -3,6 +3,29 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 38
+
+Fixes from real use (CP3, Sprint 3c):
+
+- A read-only Antigravity worker is told that shell is denied and not to stop after a denial; an
+  agy read-only result with denied actions and no `STATUS:`/`SUMMARY:` is `incomplete`, not success.
+- New failure kind `account_verification` (agy 403 "Verify your account"): the report says to verify
+  the account in Antigravity, and it is not retried on the same provider.
+- `attachments` worker field: files outside the checkout are copied into `.alethe-attachments/` of an
+  isolated worktree (or inlined, within the prompt limits), limited to trusted roots and kept out
+  of the diff; `validate` warns when a task cites an absolute path outside the checkout.
+- `dry-run` and the quota line check Antigravity's third-party `3p-5h`/`3p-week` windows for
+  non-Google models, as `run` already did.
+- `run` without a current orchestration reuses the latest one with the same cwd or title instead of
+  a temp folder, and a temp fallback never becomes the current orchestration.
+- `finalize` (default on): an isolated write worker that ends without the handoff gets one short
+  resume turn asking only for it; failures there never change the worker's status, and the turn is
+  charged to the budget.
+- Per-project worktree recipe `.alethe/worktree.json` (`seedPaths` and `setup` commands run before
+  the worker), trusted per file and content hash in the policy, run without secrets in the
+  environment and kept out of the worker's diff; `worktreeRecipe: false` turns it off.
+- Write briefs ask to run formatters and linters only on changed files.
+
 ## 37
 
 - `leadContextWarnTokens` (default 150000): the prompt hook says when the lead's conversation is

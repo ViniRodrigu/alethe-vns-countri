@@ -5,7 +5,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_failover import Base, runner
+try:
+    from tests.test_failover import Base, runner
+except ImportError:
+    from test_failover import Base, runner
 
 FAKE = """
 import json, sys

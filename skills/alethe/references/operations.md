@@ -547,6 +547,35 @@ After completion, inspect `status.txt` and `diff.patch`. Apply or reproduce revi
 main checkout, run combined validation there, and remove the worktree only after every useful
 change has been handled.
 
+### Worktree recipe (`.alethe/worktree.json`)
+
+A repository may place `.alethe/worktree.json` at its main checkout root to configure isolated
+worktrees across plans:
+
+```json
+{
+  "seedPaths": ["vendor", ".env"],
+  "setup": [
+    { "command": "php", "args": ["artisan", "package:discover"], "timeoutSeconds": 300 }
+  ]
+}
+```
+
+- `seedPaths`: repository-relative paths merged and deduplicated with the worker's own `seedPaths`.
+- `setup`: up to 5 `{command, args, timeoutSeconds}` commands (default 300 seconds, 1 to 3600) run
+  in the new worktree, in order, after seeding and before the worker starts (and before
+  `allowedPaths` snapshotting). Output goes to `worktree-setup.log` in the worker folder, and each
+  step's result (`command`, `exitCode`, `timedOut`, and `error` if it could not start) is recorded
+  in `worktreeSetup` in `outcome.json`; a failure does not stop the worker.
+- Missing file is a no-op; invalid JSON or schema fails `validate` and `dry-run` naming the file.
+  When a recipe applies, `validate` and `dry-run` report `worktree recipe .alethe/worktree.json: N seed paths, M setup commands`.
+- Set `"worktreeRecipe": false` on a worker to ignore the recipe for that worker.
+- The recipe comes from the repository, so its `setup` commands run only when the saved policy trusts
+  that file and content: `trust.worktreeRecipes` maps the recipe's absolute path to its SHA-256.
+  Until then (or after the file changes), `validate` and `dry-run` list the commands and print the
+  exact entry to add; `seedPaths` still apply. Setup runs without secret variables in the environment
+  and its changes are not part of the worker's diff.
+
 ## Sending review findings back to a worker
 
 When a reviewer or the lead finds problems in an isolated writer's diff, use `fix` instead of
