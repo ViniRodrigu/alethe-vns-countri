@@ -7,8 +7,7 @@ from pathlib import Path
 
 def main() -> int:
     mode = sys.argv[1]
-    if mode != "sleep":
-        sys.stdin.read()
+    prompt = sys.stdin.read() if mode != "sleep" else ""
     if mode == "claude":
         print(
             json.dumps(
@@ -103,6 +102,43 @@ def main() -> int:
                 }
             )
         )
+        return 0
+    if mode in ("delegate-ok", "delegate-bad-scope", "delegate-twice"):
+        is_audit = "audit" in prompt.lower() and "subplan" not in prompt.lower()
+        if mode == "delegate-ok" and is_audit:
+            text = "STATUS: DONE\nSUMMARY: audited and consolidated"
+        elif mode == "delegate-twice" and is_audit:
+            text = "STATUS: DELEGATE\nSUMMARY: requesting a second sub-wave"
+        else:
+            allowed = ["outside/evil.txt"] if mode == "delegate-bad-scope" else ["src/p1.txt"]
+            subplan = {
+                "version": 1,
+                "strategy": "parallel",
+                "workers": [
+                    {
+                        "id": "p1",
+                        "provider": "claude",
+                        "mode": "write",
+                        "isolate": True,
+                        "allowedPaths": allowed,
+                        "task": "Write child file.",
+                    }
+                ],
+            }
+            subplan_path = Path(".alethe/subplan.json")
+            subplan_path.parent.mkdir(parents=True, exist_ok=True)
+            subplan_path.write_text(json.dumps(subplan), encoding="utf-8")
+            text = "STATUS: DELEGATE\nSUMMARY: wrote subplan"
+        payload = {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": text,
+            "usage": {"input_tokens": 30, "output_tokens": 15},
+        }
+        if "--no-session" not in sys.argv[2:]:
+            payload["session_id"] = f"sess-{mode}"
+        print(json.dumps(payload))
         return 0
     raise SystemExit(f"unknown mode {mode}")
 

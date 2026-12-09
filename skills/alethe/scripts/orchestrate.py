@@ -257,12 +257,15 @@ SNAPSHOT_LIMIT = 5000
 MAX_LISTED_PATHS = 50
 NESTED_AGENT_FEATURES = ("multi_agent", "multi_agent_v2")
 CLAUDE_AGENT_TOOLS = "Agent,Workflow"
-WORKER_STATUSES = ("DONE", "DONE_WITH_CONCERNS", "BLOCKED", "NEEDS_CONTEXT")
+WORKER_STATUSES = ("DONE", "DONE_WITH_CONCERNS", "BLOCKED", "NEEDS_CONTEXT", "DELEGATE")
 VERDICTS = ("PASS", "FAIL", "NOT_PROVEN")
 MARKS = ("used", "partial", "discarded")
 SHORT_TASK_CHARS = 400
 HANDOFF_LINE = re.compile(
     r"^[\s>*_`#-]*(STATUS|SUMMARY|VERDICT)[*_`]*\s*:[*_`\s]*(.+?)[*_`\s]*$", re.MULTILINE | re.IGNORECASE
+)
+BLOCKED_PART_LINE = re.compile(
+    r"^[\s>*_`#-]*BLOCKED[*_`]*\s*:[*_`\s]*([^:\n]+?)\s*:\s*(.+?)[*_`\s]*$", re.MULTILINE | re.IGNORECASE
 )
 FAILURE_HINTS = {
     "permission_denied": "a required tool was denied; give the worker a readable diff or choose a provider/mode that supports the needed tool",
@@ -283,6 +286,7 @@ FAILURE_HINTS = {
     "scope_violation": "it changed files outside allowedPaths, a forbidden path or a junk name; discard the worktree and narrow the brief",
     "environment": "a tool it needs is missing or blocked where it runs; fix the environment or route only this unit elsewhere, and keep the other units on alethe instead of moving everything to the lead",
     "read_only_violation": "the checkout changed while read-only; evidence was saved and only isolated worktree changes were reverted",
+    "subplan_rejected": "the sub-master's subplan was rejected twice; narrow or clarify the brief and allowedPaths",
 }
 # Paths an operator worker with allowedPaths may never change unless the plan names them literally.
 DEFAULT_FORBIDDEN_PATHS = (
@@ -362,6 +366,20 @@ FORMATTER_SCOPE_NOTE = (
     "Run formatters and linters only on the files you changed "
     "(for example with the tool's dirty/changed-files option), never on the whole repository."
 )
+DELEGATE_BRIEF = """
+## Delegate sub-master instructions
+
+- Role: plan the work into bounded child units, delegate them, audit the integrated result, and make only small few-line fixes yourself; do not implement whole parts directly.
+- Requesting the sub-wave: write a valid plan JSON to `{subplan_file}` in this worktree and end your turn with `STATUS: DELEGATE`.
+- Two-level limit: children cannot use `strategy: delegate` or `tier: strong`, and every child must set `isolate: true`.
+- Children budget (audit reserve already subtracted): {children_budget}
+- Inherited `allowedPaths` (every child must stay within these): {allowed_paths}
+- Subplan skeleton (adjust workers as needed; do not set `cwd`):
+```json
+{skeleton}
+```
+- Final handoff (after the sub-wave is audited): end with `STATUS: DONE` (or `DONE_WITH_CONCERNS` / `BLOCKED` / `NEEDS_CONTEXT`), one `SUMMARY: <one sentence>`, and one `BLOCKED: <part-id>: <reason>` line for each blocked part.
+""".strip()
 
 
 class PlanError(ValueError):
@@ -3287,6 +3305,9 @@ def validate_plan(
         if claude_skills and chosen_provider != "claude":
             raise PlanError(f"worker {worker_id} needs Claude skills; select Claude or remove claudeSkills")
         normalized["provider"] = chosen_provider
+        if worker_strategy == DELEGATE_STRATEGY:
+            task = f"{task.rstrip()}\n\n{format_delegate_brief(normalized)}\n"
+            normalized["task"] = task
         if chosen_provider == requested_provider:
             normalized["routingNote"] = None
         elif requested_provider == "auto":
@@ -3341,6 +3362,48 @@ def validate_plan(
         "policy": policy,
         "workers": normalized_workers,
     }
+
+
+def format_delegate_brief(worker: Dict[str, Any]) -> str:
+    """Build the delegate sub-master instructions appended only to strategy=delegate briefs."""
+    children_budget, _ = split_delegate_budget(worker["budget"])
+    parent_allowed = (worker.get("pathGuard") or {}).get("allowed")
+    skeleton = scaffold_plan("parallel", 2, "<worktree>", worker["provider"])
+    for entry in skeleton["workers"]:
+        entry.pop("cwd", None)
+        if parent_allowed:
+            entry["allowedPaths"] = list(parent_allowed)
+    return DELEGATE_BRIEF.format(
+        subplan_file=SUBPLAN_FILE,
+        children_budget=json.dumps(children_budget, ensure_ascii=False),
+        allowed_paths=json.dumps(parent_allowed, ensure_ascii=False) if parent_allowed else "none",
+        skeleton=json.dumps(skeleton, indent=2, ensure_ascii=False),
+    )
+
+
+def extract_subplan(worktree: Path) -> Tuple[Optional[Any], Optional[str]]:
+    """Read and remove SUBPLAN_FILE from the worktree before diff capture or pathGuard."""
+    subplan_path = worktree / SUBPLAN_FILE
+    if not subplan_path.is_file():
+        return None, None
+    try:
+        text = subplan_path.read_text(encoding="utf-8")
+    except OSError as error:
+        return None, f"cannot read {SUBPLAN_FILE}: {error}"
+    finally:
+        try:
+            subplan_path.unlink()
+        except OSError:
+            pass
+        try:
+            if subplan_path.parent.name == ".alethe":
+                subplan_path.parent.rmdir()
+        except OSError:
+            pass
+    try:
+        return json.loads(text), None
+    except json.JSONDecodeError as error:
+        return None, f"invalid JSON in {SUBPLAN_FILE}: {error}"
 
 
 def split_delegate_budget(budget: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -4951,7 +5014,7 @@ class CheckoutRegistry:
             return dict(self.overlaps.pop(worker_id, {}))
 
 
-def parse_handoff(text: str) -> Dict[str, Optional[str]]:
+def parse_handoff(text: str) -> Dict[str, Any]:
     status = verdict = summary = None
     for match in HANDOFF_LINE.finditer(text or ""):
         key, value = match.group(1).upper(), match.group(2).strip()
@@ -4965,7 +5028,14 @@ def parse_handoff(text: str) -> Dict[str, Optional[str]]:
             summary = value
     if summary and len(summary) > NOTE_LIMITS["workerWhy"]:
         summary = summary[: NOTE_LIMITS["workerWhy"] - 3].rstrip() + "..."
-    return {"workerStatus": status, "workerSummary": summary, "verdict": verdict}
+    blocked_parts = [
+        {"id": match.group(1).strip(), "reason": match.group(2).strip()}
+        for match in BLOCKED_PART_LINE.finditer(text or "")
+    ]
+    result: Dict[str, Any] = {"workerStatus": status, "workerSummary": summary, "verdict": verdict}
+    if blocked_parts:
+        result["blockedParts"] = blocked_parts
+    return result
 
 
 def extract_details(values: Sequence[Any]) -> Dict[str, List[str]]:
@@ -5653,6 +5723,37 @@ def resume_session_turn(
         tracker.charge(worker_id, turn_metrics)
 
 
+def _validate_extracted_subplan(
+    worktree: Path,
+    worker: Dict[str, Any],
+    children_budget: Dict[str, Any],
+    policy: Dict[str, Any],
+    policy_path: Path,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    raw, json_error = extract_subplan(worktree)
+    if json_error is not None:
+        return None, json_error
+    if raw is None:
+        return None, f"missing {SUBPLAN_FILE}"
+    try:
+        return validate_subplan(raw, worker, children_budget, policy, policy_path, worktree), None
+    except PlanError as plan_error:
+        return None, str(plan_error)
+
+
+def run_delegate_subwave(
+    worker: Dict[str, Any],
+    subplan: Dict[str, Any],
+    worktree: Path,
+    worker_dir: Path,
+    run_dir: Path,
+    tracker: BudgetTracker,
+    policy_path: Path,
+) -> Dict[str, Any]:
+    """Run the child sub-wave for a delegate unit and apply accepted child patches."""
+    raise NotImplementedError("run_delegate_subwave is implemented in Task 6")
+
+
 def run_worker(
     worker: Dict[str, Any],
     run_id: str,
@@ -5871,6 +5972,8 @@ def run_worker(
         if not result_text and details["permissionDenials"] and status == "failed":
             error = "permission denied: " + ", ".join(details["permissionDenials"])
         handoff = parse_handoff(result_text)
+        session_id = extract_session(values)
+        charged_first = False
         kind, reset_hint = classify_failure(status, error, stderr_path, result_text, ended == "stalled")
         if ended == "stopped":
             status, error, kind, reset_hint = "stopped", "stopped on request", "stopped", None
@@ -5879,6 +5982,51 @@ def run_worker(
                 and kind == "permission_denied" and ended is None and checkout_changed(cwd)):
             # agy refused a shell command but still edited files: the runner's own checks decide.
             status, kind, error = "succeeded", None, None
+        if (
+            worker.get("strategy") == DELEGATE_STRATEGY
+            and status == "succeeded"
+            and handoff.get("workerStatus") == "DELEGATE"
+        ):
+            policy_path = Path(state.value["policyPath"])
+            try:
+                del_policy = load_policy(policy_path)
+            except (OSError, PlanError):
+                del_policy = dict(DEFAULT_POLICY)
+            children_budget, _ = split_delegate_budget(worker["budget"])
+            subplan, subplan_error = _validate_extracted_subplan(
+                cwd, worker, children_budget, del_policy, policy_path
+            )
+            if not PROVIDER_CAPABILITIES.get(worker["provider"], {}).get("resume") or not session_id:
+                status, kind, reset_hint = "failed", "error", None
+                error = "delegate needs resume: sub-master produced no sessionId"
+            else:
+                if subplan_error is not None:
+                    tracker.charge(worker_id, metrics)
+                    charged_first = True
+                    retry_prompt = (
+                        f"Your subplan in {SUBPLAN_FILE} was rejected: {subplan_error}\n\n"
+                        f"Fix {SUBPLAN_FILE} and end with STATUS: DELEGATE."
+                    )
+                    retry_turn = resume_session_turn(
+                        worker, session_id, retry_prompt, worker_dir, run_dir, cwd, "subplan-retry",
+                        tracker, del_policy,
+                        help_cache=help_cache, help_lock=help_lock, registry=registry, state=state,
+                    )
+                    metrics = merge_worker_metrics(metrics, retry_turn["metrics"])
+                    if retry_turn["sessionId"]:
+                        session_id = retry_turn["sessionId"]
+                    if retry_turn["status"] != "ok":
+                        status, kind, reset_hint = "failed", "subplan_rejected", None
+                        error = f"subplan rejected ({subplan_error}); retry failed: {retry_turn['reason']}"
+                    else:
+                        subplan, subplan_error = _validate_extracted_subplan(
+                            cwd, worker, children_budget, del_policy, policy_path
+                        )
+                        if subplan_error is not None:
+                            status, kind, reset_hint = "failed", "subplan_rejected", None
+                            error = f"subplan rejected twice: {subplan_error}"
+                if status == "succeeded" and subplan is not None:
+                    run_delegate_subwave(worker, subplan, cwd, worker_dir, run_dir, tracker, policy_path)
         if worker.get("freeProposal") and status == "succeeded":
             files = extract_files(result_text)
             try:
@@ -5980,9 +6128,7 @@ def run_worker(
                             if p and not is_attachment_path(p)
                         ]
                     dirty_before = sorted(set(before).intersection(diff_paths))[:MAX_LISTED_PATHS]
-        session_id = extract_session(values)
         finalize_info: Optional[Dict[str, Any]] = None
-        charged_first = False
         fin_metrics: Dict[str, Any] = {}
         needs_finalize = (
             worker["mode"] == "write"
