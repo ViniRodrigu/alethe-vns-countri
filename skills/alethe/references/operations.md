@@ -26,6 +26,7 @@ python scripts/orchestrate.py plan-view <plan.json> [--master TEXT]
 python scripts/orchestrate.py new "Rename the login helper" --playbook scout-then-build --why "..."
 python scripts/orchestrate.py run <plan.json> --in current --detach
 python scripts/orchestrate.py run <plan.json> --brief
+python scripts/orchestrate.py fix <worker-id> --notes <text | @file> [--run <folder>] [--provider <name|auto>] [--brief]
 python scripts/orchestrate.py wait --timeout 60 --brief
 python scripts/orchestrate.py wait --run-dir <folder> --timeout 60
 python scripts/orchestrate.py budget --max-calls 8 --max-reported-cost-usd 2
@@ -545,6 +546,23 @@ The runner never stashes or commits the main checkout and never copies the whole
 After completion, inspect `status.txt` and `diff.patch`. Apply or reproduce reviewed changes in the
 main checkout, run combined validation there, and remove the worktree only after every useful
 change has been handled.
+
+## Sending review findings back to a worker
+
+When a reviewer or the lead finds problems in an isolated writer's diff, use `fix` instead of
+having the lead edit code or write a new plan JSON:
+
+```text
+python scripts/orchestrate.py fix <worker-id> --notes <text | @file> [--run <folder>] [--provider <name|auto>] [--brief]
+```
+
+It finds `<worker-id>` in `--run` (or the most recent run in the current orchestration that has
+it), verifies `mode: write` with `isolate: true` and an existing worktree, and runs a one-worker
+`-fix<N>` wave reusing that worktree with the same `allowedPaths`, `forbiddenPaths`,
+`acceptance` (and `prepare`), `tier`, `cwd`, `requires`, and `allowCommands`. By default it keeps
+the original provider (or routes via `auto` when `spareLead` is on and that provider is the
+lead's family) and prints the `--brief` summary. Pass `--notes @file` to read findings from a
+UTF-8 file.
 
 ## Failure and retry
 

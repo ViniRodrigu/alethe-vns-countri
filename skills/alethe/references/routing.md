@@ -66,6 +66,16 @@ effort, or resumed session.
 `spareLead` (boolean, default `false`) keeps worker units off the lead's own provider family when
 other providers have headroom. Turn it on or off with `policy set --spare-lead on|off`.
 
+`leadContextWarnTokens` (integer, default `150000`, `0` disables) sets the lead transcript context
+threshold at which the `UserPromptSubmit` hook warns that every tool call re-reads the context and
+suggests delegating or `/compact` at the next milestone. Change it with
+`policy set --lead-context-warn N`.
+
+`leadEditGuard` (`off` default, `warn`, `ask`, or `deny`) guards `PreToolUse` code edits (`Edit`,
+`Write`, `MultiEdit`, `NotebookEdit`) by the lead inside a git working tree, exempting non-code
+files, temp/config/docs/alethe paths, trivial `Edit`s (up to 3 lines), and workers. Change it with
+`policy set --lead-edit-guard off|warn|ask|deny`.
+
 `budget` holds default execution limits with the same fields a plan accepts: `maxCalls`,
 `maxWallSeconds`, `maxEstimatedPromptTokens`, `maxReportedTokens`, and `maxReportedCostUsd`.
 A plan overrides them field by field. When Alethe is installed, its Orchestration preferences own

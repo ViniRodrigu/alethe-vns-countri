@@ -1,3 +1,4 @@
+import re
 from typing import Any, Dict, Mapping, Optional
 
 
@@ -81,4 +82,16 @@ def fix_brief(task: str, command: str, tail: str) -> str:
         "Your previous changes are still in this checkout. The runner ran the acceptance command and it failed. Fix the cause shown below without weakening tests, checks or lint rules, and keep the scope of the original task.",
         f"`{command}`",
         "```\n" + (tail or "")[-MAX_MESSAGE_CHARS:] + "\n```",
+    ))
+
+
+def review_fix_brief(task: str, notes: str) -> str:
+    body = (notes or "").strip("\r\n")
+    fence = "`" * max([3, *(len(run) + 1 for run in re.findall(r"`+", body))])
+    fenced = f"{fence}\n{body}\n{fence}" if body else f"{fence}\n{fence}"
+    return "\n\n".join((
+        task.rstrip(),
+        "## Review findings to fix",
+        "Your previous changes are still in this checkout. Fix only what the findings below describe, keep the original scope, do not weaken tests or checks.",
+        fenced,
     ))

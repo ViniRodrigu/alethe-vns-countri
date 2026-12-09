@@ -472,5 +472,13 @@ tokens only on deciding and integrating:
 - Do not rerun the full test suite after a unit whose acceptance already ran it; run it once after
   integrating the wave.
 - Keep plan briefs short: name files, interfaces and the acceptance command; let the worker read.
+- Send review findings back with `orchestrate.py fix <worker-id> --notes "..."`; do not fix worker
+  code yourself (`policy set --lead-edit-guard ask` enforces it; one-line edits pass).
+- Wait for a wave with one background `run`/`wait --brief`; never poll `status` in a loop.
+- Every lead tool call re-reads the whole conversation. Batch commands, prefer fewer and larger
+  steps, and when the hook reports a large context, finish the step and ask the user to `/compact`
+  or open a fresh session with a short handoff note.
+- A project rule that keeps implementation on Claude subagents (`implementer`) overrides this; tell
+  the user what it costs and offer to route those units through alethe workers instead.
 
 Do not commit, push, tag, release, or open a pull request unless the user explicitly asked for it.

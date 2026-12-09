@@ -458,6 +458,7 @@ class PassiveTest(unittest.TestCase):
         self.assertIn("work normally", self.hook())
 
     def test_spend_step_fires_immediately(self):
+        self.call("policy", "set", "--lead-context-warn", "0")
         self.append(self.response(input_tokens=1000000, output_tokens=0,
                                   cache_read_input_tokens=0, cache_creation_input_tokens=0))
         self.assertIn("~$4.00 list", self.hook())

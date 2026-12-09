@@ -63,7 +63,14 @@ MODE_GOALS = {
 # What the PreToolUse hook does when the lead starts an implementation Agent subagent while Claude,
 # which pays for every subagent, is past quota.criticalThreshold.
 AGENT_GUARD_MODES = ("ask", "deny", "warn", "off")
+LEAD_EDIT_GUARD_MODES = ("off", "warn", "ask", "deny")
 AGENT_TOOLS = ("Agent", "Task")
+EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+NON_CODE_EXTENSIONS = frozenset({".md", ".txt", ".rst", ".json", ".yaml", ".yml", ".toml", ".csv", ".log"})
+NON_CODE_SEGMENTS = frozenset({".claude", ".alethe", "scratchpad", "docs"})
+LEAD_CONTEXT_SCAN_BYTES = 512 * 1024
+DEFAULT_LEAD_CONTEXT_WARN_TOKENS = 150000
+LEAD_EDIT_TRIVIAL_MAX_LINES = 3
 IMPLEMENTATION_AGENT = re.compile(
     r"implement|coder|develop|engineer|fix|build|refactor|migrat|writer|edit|general-purpose|test-runner|spec-review",
     re.IGNORECASE,
@@ -188,6 +195,8 @@ DEFAULT_POLICY: Dict[str, Any] = {
     "providerSwitch": "ask",
     "agentGuard": "ask",
     "spareLead": False,
+    "leadContextWarnTokens": DEFAULT_LEAD_CONTEXT_WARN_TOKENS,
+    "leadEditGuard": "off",
     "providerOrder": list(BUILTIN_PROVIDERS),
     "conserveProviders": [],
     "maxWorkers": MAX_WORKERS,
@@ -2241,6 +2250,12 @@ def validate_policy(raw: Any) -> Dict[str, Any]:
     spare_lead = raw.get("spareLead", DEFAULT_POLICY["spareLead"])
     if not isinstance(spare_lead, bool):
         raise PlanError("policy.spareLead must be a boolean")
+    lead_context_warn = raw.get("leadContextWarnTokens", DEFAULT_POLICY["leadContextWarnTokens"])
+    if not isinstance(lead_context_warn, int) or isinstance(lead_context_warn, bool) or lead_context_warn < 0:
+        raise PlanError("policy.leadContextWarnTokens must be a nonnegative integer")
+    lead_edit_guard = raw.get("leadEditGuard", DEFAULT_POLICY["leadEditGuard"])
+    if lead_edit_guard not in LEAD_EDIT_GUARD_MODES:
+        raise PlanError("policy.leadEditGuard must be " + ", ".join(LEAD_EDIT_GUARD_MODES))
     max_workers = raw.get("maxWorkers", DEFAULT_POLICY["maxWorkers"])
     max_concurrent = raw.get("maxConcurrent", DEFAULT_POLICY["maxConcurrent"])
     for label, value in (("maxWorkers", max_workers), ("maxConcurrent", max_concurrent)):
@@ -2258,6 +2273,8 @@ def validate_policy(raw: Any) -> Dict[str, Any]:
         **({"leadProvider": raw["leadProvider"]} if "leadProvider" in raw else {}),
         "agentGuard": agent_guard,
         "spareLead": spare_lead,
+        "leadContextWarnTokens": lead_context_warn,
+        "leadEditGuard": lead_edit_guard,
         "providerOrder": validate_provider_list(
             raw.get("providerOrder", DEFAULT_POLICY["providerOrder"]),
             "policy.providerOrder",
@@ -6236,6 +6253,123 @@ def agent_guard_output(event: Dict[str, Any], cwd: Path, mode: Dict[str, Any], n
     return json.dumps({"hookSpecificOutput": output}, ensure_ascii=False) + "\n"
 
 
+def last_assistant_context_tokens(transcript_path: Path) -> Optional[int]:
+    size = transcript_path.stat().st_size
+    offset = max(0, size - LEAD_CONTEXT_SCAN_BYTES)
+    with transcript_path.open("rb") as handle:
+        if offset:
+            handle.seek(offset)
+            handle.readline()
+        chunk = handle.read()
+    for raw_line in reversed(chunk.splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "assistant":
+            continue
+        message = entry.get("message")
+        usage = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(usage, dict):
+            continue
+        total = 0
+        for field in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+            val = number(usage.get(field))
+            if val is not None and math.isfinite(val) and val > 0:
+                total += int(val)
+        return total
+    return None
+
+
+def lead_context_warning(event: Dict[str, Any], policy: Dict[str, Any]) -> Optional[str]:
+    threshold = policy.get("leadContextWarnTokens", DEFAULT_LEAD_CONTEXT_WARN_TOKENS)
+    if not isinstance(threshold, int) or threshold <= 0:
+        return None
+    raw_path = event.get("transcript_path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    try:
+        path = Path(raw_path).expanduser()
+        if not path.is_file():
+            return None
+        context = last_assistant_context_tokens(path)
+    except OSError:
+        return None
+    if context is None or context < threshold:
+        return None
+    thousands = round(context / 1000)
+    return (
+        f"Lead context ~{thousands}k tokens: every tool call re-reads it. "
+        "Keep this turn short and delegate; at the next milestone ask the user to /compact "
+        "or start a fresh session with a handoff note."
+    )
+
+
+def _path_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _find_git_root(path: Path) -> Optional[Path]:
+    current = path if path.is_dir() else path.parent
+    for folder in (current, *current.parents):
+        if (folder / ".git").exists():
+            return folder
+    return None
+
+
+def lead_edit_guard_output(event: Dict[str, Any], cwd: Path) -> str:
+    policy_path = default_policy_path()
+    policy = load_policy(policy_path)
+    guard = policy.get("leadEditGuard", "off")
+    if guard == "off":
+        return ""
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+    raw_path = tool_input.get("file_path") or tool_input.get("notebook_path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return ""
+    target = Path(raw_path).expanduser()
+    if not target.is_absolute():
+        target = cwd.expanduser() / target
+    target = target.resolve()
+    git_root = _find_git_root(target)
+    if git_root is None:
+        return ""
+    if target.suffix.lower() in NON_CODE_EXTENSIONS:
+        return ""
+    if any(part in NON_CODE_SEGMENTS for part in target.parts):
+        return ""
+    config_dir = policy_path.expanduser().resolve().parent
+    if _path_within(target, config_dir):
+        return ""
+    temp_dir = Path(tempfile.gettempdir()).resolve()
+    if _path_within(target, temp_dir) and not _path_within(git_root, temp_dir):
+        return ""
+    if event.get("tool_name") == "Edit":
+        old_str = tool_input.get("old_string")
+        new_str = tool_input.get("new_string")
+        if (isinstance(old_str, str) and isinstance(new_str, str)
+                and len(old_str.splitlines()) <= LEAD_EDIT_TRIVIAL_MAX_LINES
+                and len(new_str.splitlines()) <= LEAD_EDIT_TRIVIAL_MAX_LINES):
+            return ""
+    message = (
+        'alethe leadEditGuard: the lead does not write code; send this fix to a worker with '
+        'orchestrate.py fix <worker-id> --notes "..." (or a one-worker plan). One-line fixes pass.'
+    )
+    output: Dict[str, Any] = {"hookEventName": "PreToolUse", "additionalContext": message}
+    decision = {"ask": "ask", "deny": "deny"}.get(guard)
+    if decision:
+        output["permissionDecision"] = decision
+        output["permissionDecisionReason"] = message
+    return json.dumps({"hookSpecificOutput": output}, ensure_ascii=False) + "\n"
+
+
 def hook_stdin() -> str:
     stream = getattr(sys.stdin, "buffer", None)
     if stream is None:
@@ -6261,15 +6395,20 @@ def hook_output(stdin_text: str) -> str:
             mode["seenAt"] = now
             save_mode_state(state)
         if event_name == "PreToolUse":
-            if event.get("tool_name") not in AGENT_TOOLS or mode.get("goal") == "freestyle":
+            tool_name = event.get("tool_name")
+            if tool_name in EDIT_TOOLS:
+                return lead_edit_guard_output(event, cwd)
+            if tool_name not in AGENT_TOOLS or mode.get("goal") == "freestyle":
                 return ""
             return agent_guard_output(event, cwd, mode, now)
+        policy = load_policy(default_policy_path())
         if mode.get("goal") == "passive":
             output = passive_hook(event, cwd, mode, now)
             if event_name == "UserPromptSubmit":
                 usage, installed = session_quota(event, cwd, now)[0], available_builtin_providers()
-                for guidance in (lead_quota_guidance(usage, load_policy(default_policy_path()), installed),
-                                 exhausted_provider_guidance(usage, playbook_settings()["passive"]["prefer"], installed)):
+                for guidance in (lead_quota_guidance(usage, policy, installed),
+                                 exhausted_provider_guidance(usage, playbook_settings()["passive"]["prefer"], installed),
+                                 lead_context_warning(event, policy)):
                     if guidance and guidance not in output:
                         output = (output.rstrip("\n") + "\n" if output else "") + guidance + "\n"
             return output
@@ -6280,10 +6419,13 @@ def hook_output(stdin_text: str) -> str:
             usage = session_quota(event, cwd, now)[0]
             text += " Quota: " + quota_lines(usage)
             installed = available_builtin_providers()
-            for guidance in (lead_quota_guidance(usage, load_policy(default_policy_path()), installed),
+            for guidance in (lead_quota_guidance(usage, policy, installed),
                              exhausted_provider_guidance(usage, playbook_settings()["passive"]["prefer"], installed)):
                 if guidance:
                     text += " " + guidance
+        context_warning = lead_context_warning(event, policy)
+        if context_warning:
+            text += "\n" + context_warning
         return text + "\n"
     except Exception:  # A hook must never block the user's prompt.
         return ""
@@ -6862,14 +7004,24 @@ def run_batch(
     allow_low_quota: bool = False,
     allow_strong: bool = False,
     brief: bool = False,
+    raw_plan: Optional[Dict[str, Any]] = None,
+    reuse_worktrees: Optional[Mapping[str, str]] = None,
 ) -> int:
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
     orchestration = requested_run_dir.parent if requested_run_dir and (requested_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
     refresh_usage(policy_path)
-    plan = validate_plan(read_json(plan_path), plan_path.resolve(), load_policy(policy_path),
+    plan_data = raw_plan if raw_plan is not None else read_json(plan_path)
+    plan = validate_plan(plan_data, plan_path.resolve(), load_policy(policy_path),
                          strategy_override, policy_path, orchestration, allow_strong=allow_strong)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
+    if reuse_worktrees:
+        plan["workers"] = [
+            {**worker, "reuseWorktree": reuse_worktrees[worker["id"]]}
+            if worker["id"] in reuse_worktrees
+            else worker
+            for worker in plan["workers"]
+        ]
     if not (allow_low_quota or background):
         refuse_low_quota(plan["workers"], policy_path)
     started = dt.datetime.now(dt.timezone.utc)
@@ -7005,6 +7157,172 @@ def run_batch(
             )
         )
     return 0 if status == "done" else 1
+
+
+def read_fix_notes(raw: str) -> str:
+    value = require_string(raw, "--notes")
+    if value.startswith("@"):
+        target = Path(require_string(value[1:], "--notes file")).expanduser()
+        try:
+            text = target.read_text(encoding="utf-8")
+        except OSError as error:
+            raise PlanError(f"cannot read notes file {target}: {error}") from error
+        return require_string(text, f"--notes file {target}")
+    return value
+
+
+def next_fix_id(worker_id: str, runs: Sequence[Path], folder: Optional[Path]) -> str:
+    existing = set()
+    scan_runs = list(runs)
+    if folder is not None and (folder / ORCHESTRATION_FILE).is_file():
+        scan_runs.extend(wave_dirs(folder))
+    for run_dir in scan_runs:
+        state = read_optional_json(run_dir / "state.json")
+        if isinstance(state, dict) and isinstance(state.get("workers"), dict):
+            existing.update(state["workers"].keys())
+    index = 1
+    while f"{worker_id}-fix{index}" in existing:
+        index += 1
+    fix_id = f"{worker_id}-fix{index}"
+    if not ID_PATTERN.fullmatch(fix_id):
+        raise PlanError(f"generated fix worker id {fix_id!r} is too long or invalid")
+    return fix_id
+
+
+def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
+    notes = read_fix_notes(args.notes)
+    runs, folder = report_target([args.run] if args.run else [])
+    target_run_dir: Optional[Path] = None
+    state: Optional[Dict[str, Any]] = None
+    for candidate in reversed(runs):
+        loaded = read_optional_json(candidate / "state.json")
+        if isinstance(loaded, dict) and args.worker_id in (loaded.get("workers") or {}):
+            target_run_dir = candidate
+            state = loaded
+            break
+    if target_run_dir is None or state is None:
+        raise PlanError(f"worker {args.worker_id!r} not found in {folder or runs[-1]}")
+
+    worker_dir = target_run_dir / "workers" / args.worker_id
+    outcome = read_optional_json(worker_dir / "outcome.json")
+    outcome = outcome if isinstance(outcome, dict) else {}
+    plan_report = read_optional_json(target_run_dir / "plan.json")
+    plan_report = plan_report if isinstance(plan_report, dict) else {}
+    planned_worker = next(
+        (entry for entry in plan_report.get("workers", [])
+         if isinstance(entry, dict) and entry.get("id") == args.worker_id),
+        {},
+    )
+    orig_plan_path = Path(state["planPath"]) if isinstance(state.get("planPath"), str) else None
+    orig_plan = read_optional_json(orig_plan_path) if orig_plan_path and orig_plan_path.is_file() else None
+    orig_worker = next(
+        (entry for entry in (orig_plan.get("workers", []) if isinstance(orig_plan, dict) else [])
+         if isinstance(entry, dict) and entry.get("id") == args.worker_id),
+        {},
+    )
+    state_worker = state["workers"][args.worker_id]
+    mode = orig_worker.get("mode") or planned_worker.get("mode")
+    if mode != "write":
+        raise PlanError(f"worker {args.worker_id} is mode {mode or 'unknown'}; fix requires mode: write and isolate: true")
+    isolate = planned_worker.get("isolate") if "isolate" in planned_worker else orig_worker.get("isolate", False)
+    if not isolate:
+        raise PlanError(f"worker {args.worker_id} is not isolated; fix requires isolate: true")
+    worktree_str = outcome.get("worktree") or state_worker.get("worktree")
+    if not isinstance(worktree_str, str) or not worktree_str or not Path(worktree_str).is_dir():
+        raise PlanError(f"worktree for worker {args.worker_id} does not exist: {worktree_str or 'none'}")
+
+    orig_provider = (
+        outcome.get("provider")
+        or state_worker.get("provider")
+        or planned_worker.get("provider")
+        or orig_worker.get("provider")
+    )
+    if args.provider:
+        provider = normalized_provider(args.provider)
+    else:
+        provider = normalized_provider(orig_provider)
+        policy = load_policy(policy_path)
+        lead = routing.lead_family(os.environ, policy, available_builtin_providers())
+        if policy.get("spareLead") and lead and provider == lead:
+            provider = "auto"
+
+    prompt_path = worker_dir / "prompt.txt"
+    if prompt_path.is_file():
+        raw_task = prompt_path.read_text(encoding="utf-8", errors="replace").split("\n\nRuntime contract:", 1)[0].strip()
+    elif orig_worker.get("task"):
+        raw_task = str(orig_worker["task"]).strip()
+    elif orig_worker.get("taskFile") and orig_plan_path:
+        task_path = Path(orig_worker["taskFile"])
+        if not task_path.is_absolute():
+            task_path = orig_plan_path.parent / task_path
+        raw_task = task_path.read_text(encoding="utf-8").strip()
+    else:
+        raise PlanError(f"cannot find original task for worker {args.worker_id}")
+    fix_task = handoff.review_fix_brief(raw_task, notes)
+
+    cwd = outcome.get("originCwd") or state_worker.get("originCwd")
+    if not cwd and orig_worker.get("cwd"):
+        raw_cwd = Path(orig_worker["cwd"]).expanduser()
+        if not raw_cwd.is_absolute() and orig_plan_path:
+            raw_cwd = (orig_plan_path.parent / raw_cwd).resolve()
+        cwd = str(raw_cwd)
+    if not cwd:
+        raise PlanError(f"cannot find original cwd for worker {args.worker_id}")
+
+    fix_id = next_fix_id(args.worker_id, runs, folder)
+    worker_entry: Dict[str, Any] = {
+        "id": fix_id,
+        "provider": provider,
+        "mode": "write",
+        "isolate": True,
+        "cwd": cwd,
+        "task": fix_task,
+    }
+    for field in (
+        "allowedPaths",
+        "forbiddenPaths",
+        "acceptance",
+        "tier",
+        "requires",
+        "allowCommands",
+        "timeoutSeconds",
+        "idleTimeoutSeconds",
+        "acceptanceRetries",
+        "mcp",
+        "role",
+    ):
+        value = orig_worker.get(field) if field in orig_worker else planned_worker.get(field)
+        if value is not None:
+            worker_entry[field] = copy.deepcopy(value)
+    if provider == orig_provider and provider != "auto":
+        if worker_entry.get("tier") in (None, "standard"):
+            for field in ("model", "effort"):
+                value = orig_worker.get(field) if field in orig_worker else planned_worker.get(field)
+                if value is not None:
+                    worker_entry[field] = value
+        if provider == "custom":
+            for field in ("command", "args", "promptTransport", "outputFormat", "allowUnsafe"):
+                if field in orig_worker:
+                    worker_entry[field] = copy.deepcopy(orig_worker[field])
+
+    fix_plan = {
+        "version": PLAN_VERSION,
+        "strategy": "quality",
+        "phase": "fix",
+        "workers": [worker_entry],
+    }
+    orch = target_run_dir.parent if (target_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
+    requested_run_dir = next_wave_dir(orch, "fix") if orch is not None else None
+    plan_ref = orig_plan_path if orig_plan_path and orig_plan_path.is_file() else (target_run_dir / "plan.json")
+    return run_batch(
+        plan_ref,
+        requested_run_dir,
+        policy_path,
+        None,
+        brief=True,
+        raw_plan=fix_plan,
+        reuse_worktrees={fix_id: worktree_str},
+    )
 
 
 def flag_value(args: Sequence[str], flag: str) -> Optional[str]:
@@ -8214,6 +8532,10 @@ def update_policy(args: argparse.Namespace, policy_path: Path) -> Dict[str, Any]
         policy["agentGuard"] = args.agent_guard
     if getattr(args, "spare_lead", None):
         policy["spareLead"] = args.spare_lead == "on"
+    if getattr(args, "lead_context_warn", None) is not None:
+        policy["leadContextWarnTokens"] = args.lead_context_warn
+    if getattr(args, "lead_edit_guard", None):
+        policy["leadEditGuard"] = args.lead_edit_guard
     if args.provider_order:
         policy["providerOrder"] = validate_provider_list(
             args.provider_order, "provider order", allow_empty=False
@@ -8361,6 +8683,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--allow-low-quota", action="store_true", help="start workers past quota.stopAt; only after the user agrees"
     )
     run_parser.add_argument("--brief", action="store_true", help="print a compact plain-text wave summary")
+    fix_parser = subparsers.add_parser(
+        "fix", help="send review findings back to an isolated write worker, reusing its worktree"
+    )
+    fix_parser.add_argument("worker_id", metavar="WORKER_ID")
+    fix_parser.add_argument("--notes", required=True, help="review findings text or @path/to/file")
+    fix_parser.add_argument("--run", type=Path, help="run directory or orchestration folder")
+    fix_parser.add_argument("--provider", help="override provider (name or auto)")
+    fix_parser.add_argument("--brief", action="store_true", help="print compact plain-text summary (default)")
+    fix_parser.add_argument("--policy", type=Path)
     report_parser = subparsers.add_parser(
         "report", help="explain what runs did, why, and what they reported spending"
     )
@@ -8449,6 +8780,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                help="what the PreToolUse hook does with an implementation Agent subagent while Claude is critical")
     policy_parser.add_argument("--spare-lead", choices=["on", "off"],
                                help="keep worker units off the lead's own provider family when other providers have headroom")
+    policy_parser.add_argument("--lead-context-warn", type=int, metavar="N",
+                               help="warn on UserPromptSubmit when lead context reaches N tokens (0 disables)")
+    policy_parser.add_argument("--lead-edit-guard", choices=list(LEAD_EDIT_GUARD_MODES),
+                               help="what the PreToolUse hook does when the lead edits code in a git working tree")
     policy_parser.add_argument("--provider-order", nargs="+", choices=list(BUILTIN_PROVIDERS))
     policy_parser.add_argument(
         "--conserve-providers", nargs="*", choices=list(BUILTIN_PROVIDERS)
@@ -8571,6 +8906,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 print(json.dumps(payload, indent=2, ensure_ascii=False))
             return 0
+        if args.command == "fix":
+            policy_path = (args.policy or default_policy_path()).expanduser().resolve()
+            return fix_worker_command(args, policy_path)
         if args.command == "new":
             if args.title is not None and args.title_option is not None:
                 raise PlanError("use either the positional title or --title, not both")
