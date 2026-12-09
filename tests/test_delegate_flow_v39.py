@@ -35,7 +35,17 @@ class DelegateFlowTest(Base):
             subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
         return repo
 
-    def _run_delegate(self, name, mode_arg, *, extra_cli_args=(), strategy="delegate", budget=None):
+    def _run_delegate(
+        self,
+        name,
+        mode_arg,
+        *,
+        extra_cli_args=(),
+        strategy="delegate",
+        budget=None,
+        child_invocations=None,
+        acceptance=None,
+    ):
         self.set_policy(order=("claude", "codex"))
         repo = self.init_repo(f"{name}-repo")
         worker = {
@@ -51,15 +61,24 @@ class DelegateFlowTest(Base):
             worker["strategy"] = strategy
             worker["tier"] = "strong"
             worker["budget"] = budget or {"maxCalls": 12, "maxReportedTokens": 2000000, "maxWallSeconds": 5400}
+        if acceptance is not None:
+            worker["acceptance"] = acceptance
         plan_path = self.root / f"{name}.json"
         plan_path.write_text(
             json.dumps({"version": 1, "strategy": "economy", "workers": [worker]}),
             encoding="utf-8",
         )
         run_dir = self.root / f"{name}-run"
+        child_map = child_invocations or {}
 
         def invocation(w, cwd, wd, *args):
             result = wd / "result.md"
+            if w["id"] in child_map:
+                spec = child_map[w["id"]]
+                cli_args = spec(w, cwd, wd, run_dir) if callable(spec) else spec
+                return [sys.executable, str(FAKE_CLI), *cli_args], True, "jsonl", result
+            if w["id"] != "u-big":
+                return [sys.executable, str(FAKE_CLI), "child-write", f"src/{w['id']}.txt"], True, "jsonl", result
             return [sys.executable, str(FAKE_CLI), mode_arg, *extra_cli_args], True, "jsonl", result
 
         with mock.patch.object(runner, "build_invocation", side_effect=invocation):
@@ -111,6 +130,231 @@ class DelegateFlowTest(Base):
         self.assertNotEqual(code, 0)
         self.assertEqual(outcome["status"], "failed")
         self.assertIn("delegate needs resume", outcome["error"] or "")
+
+    def _write_subplan_fixture(self, name, workers, **extra):
+        path = self.root / f"{name}-subplan.json"
+        path.write_text(
+            json.dumps({"version": 1, "strategy": "parallel", "workers": workers, **extra}),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_delegate_happy_path(self):
+        subplan = self._write_subplan_fixture(
+            "happy",
+            [
+                {
+                    "id": "p1",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p1.txt"],
+                    "task": "Write p1.",
+                },
+                {
+                    "id": "p2",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p2.txt"],
+                    "task": "Write p2.",
+                },
+            ],
+        )
+        code, err, outcome, worker_dir = self._run_delegate(
+            "happy", "delegate-ok", extra_cli_args=("--subplan", str(subplan))
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(outcome["status"], "succeeded")
+        self.assertTrue((worker_dir / "children" / "state.json").is_file())
+        diff_text = (worker_dir / "diff.patch").read_text(encoding="utf-8")
+        self.assertIn("src/p1.txt", diff_text)
+        self.assertIn("src/p2.txt", diff_text)
+        audit_prompt = (worker_dir / "audit-prompt.txt").read_text(encoding="utf-8")
+        self.assertIn("p1", audit_prompt)
+        self.assertIn("p2", audit_prompt)
+        self.assertEqual([c["id"] for c in outcome["children"]], ["p1", "p2"])
+        self.assertEqual(outcome["blockedParts"], [])
+        self.assertIn("subMasterMetrics", outcome["delegate"])
+        self.assertIn("childrenBudget", outcome["delegate"])
+        self.assertIn("auditReserve", outcome["delegate"])
+
+    def test_delegate_partial(self):
+        code, _, outcome, worker_dir = self._run_delegate("partial", "delegate-blocked")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(outcome["status"], "partial")
+        self.assertEqual(outcome["blockedParts"][0]["id"], "p2")
+        self.assertEqual(outcome["blockedParts"][0]["reason"], "aceite falhou")
+        state = json.loads((worker_dir.parent.parent / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "partial")
+
+    def test_second_delegate_blocks(self):
+        code, _, outcome, worker_dir = self._run_delegate("twice", "delegate-twice")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(outcome["status"], "partial")
+        reasons = [part["reason"] for part in outcome["blockedParts"]]
+        self.assertIn("pediu outra sub-onda", reasons)
+        self.assertTrue((worker_dir / "children" / "state.json").is_file())
+        self.assertFalse((worker_dir / "children" / "workers" / "u-big").exists())
+
+        fail_acc = {
+            "command": sys.executable,
+            "args": ["-c", "import sys; sys.exit(1)"],
+        }
+        code_fail, _, outcome_fail, _ = self._run_delegate(
+            "twice-fail", "delegate-twice", acceptance=fail_acc
+        )
+        self.assertNotEqual(code_fail, 0)
+        self.assertEqual(outcome_fail["status"], "failed")
+        self.assertIn("pediu outra sub-onda", [p["reason"] for p in outcome_fail["blockedParts"]])
+
+    def test_audit_reserve_respected(self):
+        fail_acc = {
+            "command": sys.executable,
+            "args": ["-c", "import sys; sys.exit(1)"],
+        }
+        subplan = self._write_subplan_fixture(
+            "reserve",
+            [
+                {
+                    "id": "p1",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p1.txt"],
+                    "acceptance": fail_acc,
+                    "acceptanceRetries": 1,
+                    "task": "Write p1.",
+                },
+                {
+                    "id": "p2",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p2.txt"],
+                    "acceptance": fail_acc,
+                    "acceptanceRetries": 1,
+                    "task": "Write p2.",
+                },
+            ],
+            maxConcurrent=1,
+        )
+        _, _, outcome, worker_dir = self._run_delegate(
+            "reserve",
+            "delegate-ok",
+            extra_cli_args=("--subplan", str(subplan)),
+            budget={"maxCalls": 3},
+        )
+        children_state = json.loads((worker_dir / "children" / "state.json").read_text(encoding="utf-8"))
+        self.assertLessEqual(children_state["budgetUsage"]["calls"], 2)
+        self.assertTrue((worker_dir / "audit-prompt.txt").is_file())
+        self.assertEqual(outcome["status"], "partial")
+
+    def test_budget_exhausted_children(self):
+        subplan = self._write_subplan_fixture(
+            "overbudget",
+            [
+                {
+                    "id": "p1",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p1.txt"],
+                    "task": "Write p1.",
+                }
+            ],
+            budget={"maxCalls": 10},
+        )
+        code, _, outcome, worker_dir = self._run_delegate(
+            "overbudget",
+            "delegate-ok",
+            extra_cli_args=("--subplan", str(subplan)),
+            budget={"maxCalls": 5},
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(outcome["status"], "failed")
+        self.assertEqual(outcome["failureKind"], "subplan_rejected")
+        self.assertTrue((worker_dir / "subplan-retry-prompt.txt").is_file())
+
+    def test_child_conflict_reported(self):
+        subplan = self._write_subplan_fixture(
+            "conflict",
+            [
+                {
+                    "id": "p1",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/keep.txt"],
+                    "task": "Edit keep.txt as p1.",
+                },
+                {
+                    "id": "p2",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/keep.txt"],
+                    "task": "Edit keep.txt as p2.",
+                },
+            ],
+            maxConcurrent=1,
+        )
+        code, err, outcome, worker_dir = self._run_delegate(
+            "conflict",
+            "delegate-ok",
+            extra_cli_args=("--subplan", str(subplan)),
+            child_invocations={
+                "p1": ["child-write", "src/keep.txt", "from p1\n"],
+                "p2": ["child-write", "src/keep.txt", "from p2\n"],
+            },
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(outcome["status"], "succeeded")
+        by_id = {c["id"]: c for c in outcome["children"]}
+        self.assertIsNone(by_id["p1"]["conflict"])
+        self.assertTrue(by_id["p2"]["conflict"])
+        self.assertTrue((worker_dir / "children" / "workers" / "p2" / "diff.patch").is_file())
+        audit_prompt = (worker_dir / "audit-prompt.txt").read_text(encoding="utf-8")
+        self.assertIn(by_id["p2"]["conflict"].splitlines()[0], audit_prompt)
+
+    def test_stop_during_subwave(self):
+        subplan = self._write_subplan_fixture(
+            "stop",
+            [
+                {
+                    "id": "p1",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p1.txt"],
+                    "task": "Write p1.",
+                },
+                {
+                    "id": "p2",
+                    "provider": "claude",
+                    "mode": "write",
+                    "isolate": True,
+                    "allowedPaths": ["src/p2.txt"],
+                    "task": "Write p2.",
+                },
+            ],
+            maxConcurrent=1,
+        )
+
+        def stop_on_p1(_w, _cwd, _wd, run_dir):
+            (run_dir / runner.STOP_FILE).write_text("stop\n", encoding="utf-8")
+            return ["sleep", "0.2"]
+
+        code, _, outcome, worker_dir = self._run_delegate(
+            "stop",
+            "delegate-ok",
+            extra_cli_args=("--subplan", str(subplan)),
+            child_invocations={"p1": stop_on_p1},
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(outcome["status"], "failed")
+        self.assertIn("stopped on request", outcome["error"] or "")
+        self.assertFalse((worker_dir / "audit-prompt.txt").exists())
 
 
 if __name__ == "__main__":

@@ -103,28 +103,57 @@ def main() -> int:
             )
         )
         return 0
-    if mode in ("delegate-ok", "delegate-bad-scope", "delegate-twice"):
+    if mode == "child-write":
+        target = Path(sys.argv[2])
+        content = sys.argv[3] if len(sys.argv) > 3 else "child content\n"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        print(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "result": f"STATUS: DONE\nSUMMARY: wrote {target.as_posix()}",
+                    "session_id": f"sess-child-{target.stem}",
+                    "usage": {"input_tokens": 15, "output_tokens": 8},
+                }
+            )
+        )
+        return 0
+    if mode in ("delegate-ok", "delegate-bad-scope", "delegate-twice", "delegate-blocked"):
         is_audit = "audit" in prompt.lower() and "subplan" not in prompt.lower()
         if mode == "delegate-ok" and is_audit:
             text = "STATUS: DONE\nSUMMARY: audited and consolidated"
+        elif mode == "delegate-blocked" and is_audit:
+            text = "STATUS: DONE\nSUMMARY: partial integration\nBLOCKED: p2: aceite falhou"
         elif mode == "delegate-twice" and is_audit:
             text = "STATUS: DELEGATE\nSUMMARY: requesting a second sub-wave"
         else:
-            allowed = ["outside/evil.txt"] if mode == "delegate-bad-scope" else ["src/p1.txt"]
-            subplan = {
-                "version": 1,
-                "strategy": "parallel",
-                "workers": [
-                    {
-                        "id": "p1",
-                        "provider": "claude",
-                        "mode": "write",
-                        "isolate": True,
-                        "allowedPaths": allowed,
-                        "task": "Write child file.",
-                    }
-                ],
-            }
+            subplan_src = None
+            extra_args = sys.argv[2:]
+            for index, arg in enumerate(extra_args):
+                if arg == "--subplan" and index + 1 < len(extra_args):
+                    subplan_src = Path(extra_args[index + 1])
+                    break
+            if subplan_src is not None:
+                subplan = json.loads(subplan_src.read_text(encoding="utf-8"))
+            else:
+                allowed = ["outside/evil.txt"] if mode == "delegate-bad-scope" else ["src/p1.txt"]
+                subplan = {
+                    "version": 1,
+                    "strategy": "parallel",
+                    "workers": [
+                        {
+                            "id": "p1",
+                            "provider": "claude",
+                            "mode": "write",
+                            "isolate": True,
+                            "allowedPaths": allowed,
+                            "task": "Write child file.",
+                        }
+                    ],
+                }
             subplan_path = Path(".alethe/subplan.json")
             subplan_path.parent.mkdir(parents=True, exist_ok=True)
             subplan_path.write_text(json.dumps(subplan), encoding="utf-8")

@@ -380,6 +380,12 @@ DELEGATE_BRIEF = """
 ```
 - Final handoff (after the sub-wave is audited): end with `STATUS: DONE` (or `DONE_WITH_CONCERNS` / `BLOCKED` / `NEEDS_CONTEXT`), one `SUMMARY: <one sentence>`, and one `BLOCKED: <part-id>: <reason>` line for each blocked part.
 """.strip()
+AUDIT_PROMPT_HEADER = (
+    "The child sub-wave finished and accepted patches were applied to this worktree. "
+    "Audit the consolidated result, make only small fixes if needed (do not implement failed parts from scratch and do not delegate again), "
+    "and reply with STATUS: DONE|DONE_WITH_CONCERNS|BLOCKED|NEEDS_CONTEXT, SUMMARY: <one sentence>, "
+    "and BLOCKED: <part-id>: <reason> for each unresolved part.\n\nChildren:"
+)
 
 
 class PlanError(ValueError):
@@ -5487,6 +5493,7 @@ def run_worker_with_failover(
             and worker.get("acceptance")
             and not worker.get("freeProposal")
             and not worker.get("continued")
+            and worker.get("strategy") != DELEGATE_STRATEGY
             and fix_turns < worker.get("acceptanceRetries", 1)
         ):
             wt = Path(outcome["worktree"]) if outcome.get("worktree") else None
@@ -5741,6 +5748,43 @@ def _validate_extracted_subplan(
         return None, str(plan_error)
 
 
+def _diff_patch_files(worktree: Path, diff_path: Path) -> List[str]:
+    if not diff_path.is_file():
+        return []
+    try:
+        raw = run_git(worktree, ["apply", "--numstat", "-z", str(diff_path)], timeout=60)
+        files: List[str] = []
+        for entry in raw.decode("utf-8", errors="surrogateescape").split("\0"):
+            if not entry:
+                continue
+            parts = entry.split("\t", 2)
+            if len(parts) == 3 and parts[2]:
+                files.append(parts[2])
+        if files:
+            return files
+    except PlanError:
+        pass
+    text = diff_path.read_text(encoding="utf-8", errors="replace")
+    return [match.group(1) for match in re.finditer(r"^diff --git a/.+? b/(.+)$", text, re.MULTILINE)]
+
+
+def format_audit_prompt(children: Sequence[Dict[str, Any]]) -> str:
+    """Format the audit resume prompt header followed by one summary line per child."""
+    lines = [AUDIT_PROMPT_HEADER]
+    for child in children:
+        acc = child.get("acceptance") or "none"
+        files = ",".join(child.get("files") or []) or "none"
+        raw_conflict = child.get("conflict")
+        conflict = " ".join(str(raw_conflict).split()) if raw_conflict else "none"
+        raw_summary = child.get("summary")
+        summary = " ".join(str(raw_summary).split()) if raw_summary else "-"
+        lines.append(
+            f"{child['id']} {child.get('status') or 'unknown'} aceite={acc} "
+            f"arquivos={files} conflito={conflict} SUMMARY: {summary}"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def run_delegate_subwave(
     worker: Dict[str, Any],
     subplan: Dict[str, Any],
@@ -5751,7 +5795,78 @@ def run_delegate_subwave(
     policy_path: Path,
 ) -> Dict[str, Any]:
     """Run the child sub-wave for a delegate unit and apply accepted child patches."""
-    raise NotImplementedError("run_delegate_subwave is implemented in Task 6")
+    children_dir = worker_dir / "children"
+    parent_state = read_optional_json(run_dir / "state.json")
+    allow_low_quota = bool(isinstance(parent_state, dict) and parent_state.get("allowLowQuota"))
+    nested = NestedRun(tracker, worker["id"], run_dir, run_dir / STOP_FILE)
+    run_batch(
+        worktree / SUBPLAN_FILE,
+        children_dir,
+        policy_path,
+        None,
+        allow_low_quota=allow_low_quota,
+        raw_plan=subplan,
+        nested=nested,
+    )
+    child_state = read_optional_json(children_dir / "state.json")
+    child_plan = read_optional_json(children_dir / "plan.json")
+    planned_children = {
+        entry["id"]: entry
+        for entry in (child_plan.get("workers") or [] if isinstance(child_plan, dict) else [])
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    }
+    state_workers = child_state.get("workers", {}) if isinstance(child_state, dict) else {}
+    stopped = bool(
+        (isinstance(child_state, dict) and child_state.get("status") in ("stopped", "interrupted"))
+        or (run_dir / STOP_FILE).exists()
+    )
+
+    children: List[Dict[str, Any]] = []
+    for child_worker in subplan.get("workers", []):
+        cid = child_worker["id"]
+        cdir = children_dir / "workers" / cid
+        outcome = read_optional_json(cdir / "outcome.json")
+        if not isinstance(outcome, dict):
+            entry = state_workers.get(cid)
+            outcome = entry if isinstance(entry, dict) else {}
+        planned = planned_children.get(cid, {})
+        child_status = outcome.get("status") or "failed"
+        acc = outcome.get("acceptance")
+        if isinstance(acc, dict) and "passed" in acc:
+            acceptance_status: Optional[str] = "passed" if acc["passed"] else "failed"
+        else:
+            acceptance_status = None
+        diff_path = cdir / "diff.patch"
+        files = _diff_patch_files(worktree, diff_path)
+        conflict: Optional[str] = None
+        if not stopped and child_status == "succeeded" and acceptance_status != "failed" and diff_path.is_file():
+            try:
+                apply_result = internal_git(worktree, ["apply", "--3way", str(diff_path)], None, GIT_TIMEOUT_SECONDS)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                conflict = str(error)
+            else:
+                if apply_result.returncode != 0:
+                    stderr_text = apply_result.stderr.decode("utf-8", errors="replace").strip()
+                    stdout_text = apply_result.stdout.decode("utf-8", errors="replace").strip()
+                    conflict = stderr_text or stdout_text or f"git apply --3way failed (exit {apply_result.returncode})"
+        summary = outcome.get("workerSummary") or result_summary(cdir / "result.md")
+        billed = outcome.get("billedModels")
+        model = planned.get("model") or child_worker.get("model") or (
+            billed[0] if isinstance(billed, list) and billed else None
+        )
+        children.append(
+            {
+                "id": cid,
+                "provider": outcome.get("provider") or child_worker.get("provider"),
+                "model": model,
+                "status": child_status,
+                "acceptance": acceptance_status,
+                "files": files,
+                "conflict": conflict,
+                "summary": summary,
+            }
+        )
+    return {"children": children, "stopped": stopped}
 
 
 def run_worker(
@@ -5978,12 +6093,19 @@ def run_worker(
         if ended == "stopped":
             status, error, kind, reset_hint = "stopped", "stopped on request", "stopped", None
         scope_violations = acceptance = None
+        is_delegate = worker.get("strategy") == DELEGATE_STRATEGY
+        delegate_children: List[Dict[str, Any]] = []
+        delegate_blocked: List[Dict[str, str]] = list(handoff.get("blockedParts") or [])
+        delegate_children_budget: Optional[Dict[str, Any]] = None
+        delegate_audit_reserve: Optional[Dict[str, Any]] = None
+        if is_delegate:
+            delegate_children_budget, delegate_audit_reserve = split_delegate_budget(worker["budget"])
         if (worker["provider"] == "agy" and worker["mode"] == "write" and status == "failed"
                 and kind == "permission_denied" and ended is None and checkout_changed(cwd)):
             # agy refused a shell command but still edited files: the runner's own checks decide.
             status, kind, error = "succeeded", None, None
         if (
-            worker.get("strategy") == DELEGATE_STRATEGY
+            is_delegate
             and status == "succeeded"
             and handoff.get("workerStatus") == "DELEGATE"
         ):
@@ -5992,9 +6114,8 @@ def run_worker(
                 del_policy = load_policy(policy_path)
             except (OSError, PlanError):
                 del_policy = dict(DEFAULT_POLICY)
-            children_budget, _ = split_delegate_budget(worker["budget"])
             subplan, subplan_error = _validate_extracted_subplan(
-                cwd, worker, children_budget, del_policy, policy_path
+                cwd, worker, delegate_children_budget or {}, del_policy, policy_path
             )
             if not PROVIDER_CAPABILITIES.get(worker["provider"], {}).get("resume") or not session_id:
                 status, kind, reset_hint = "failed", "error", None
@@ -6020,13 +6141,54 @@ def run_worker(
                         error = f"subplan rejected ({subplan_error}); retry failed: {retry_turn['reason']}"
                     else:
                         subplan, subplan_error = _validate_extracted_subplan(
-                            cwd, worker, children_budget, del_policy, policy_path
+                            cwd, worker, delegate_children_budget or {}, del_policy, policy_path
                         )
                         if subplan_error is not None:
                             status, kind, reset_hint = "failed", "subplan_rejected", None
                             error = f"subplan rejected twice: {subplan_error}"
                 if status == "succeeded" and subplan is not None:
-                    run_delegate_subwave(worker, subplan, cwd, worker_dir, run_dir, tracker, policy_path)
+                    if not charged_first:
+                        tracker.charge(worker_id, metrics)
+                        charged_first = True
+                    subwave = run_delegate_subwave(
+                        worker, subplan, cwd, worker_dir, run_dir, tracker, policy_path
+                    )
+                    delegate_children = list(subwave.get("children") or [])
+                    if subwave.get("stopped") or stop_requested(run_dir, state):
+                        status, kind, reset_hint = "failed", "stopped", None
+                        error = "stopped on request"
+                    else:
+                        audit_prompt = format_audit_prompt(delegate_children)
+                        audit_turn = resume_session_turn(
+                            worker, session_id, audit_prompt, worker_dir, run_dir, cwd, "audit",
+                            tracker, del_policy,
+                            help_cache=help_cache, help_lock=help_lock, registry=registry, state=state,
+                        )
+                        if audit_turn["status"] == "skipped":
+                            if audit_turn["reason"] == "stopped on request" or stop_requested(run_dir, state):
+                                status, kind, reset_hint = "failed", "stopped", None
+                                error = "stopped on request"
+                            else:
+                                status, kind, reset_hint = "failed", "budget", None
+                                error = f"audit skipped: {audit_turn['reason']}"
+                        else:
+                            metrics = merge_worker_metrics(metrics, audit_turn["metrics"])
+                            if audit_turn["sessionId"]:
+                                session_id = audit_turn["sessionId"]
+                            if audit_turn["status"] != "ok":
+                                if stop_requested(run_dir, state):
+                                    status, kind, reset_hint = "failed", "stopped", None
+                                    error = "stopped on request"
+                                else:
+                                    status, kind, reset_hint = "failed", "error", None
+                                    error = f"audit turn failed: {audit_turn['reason']}"
+                            else:
+                                result_text = audit_turn["text"]
+                                handoff = parse_handoff(result_text)
+                                delegate_blocked = list(handoff.get("blockedParts") or [])
+                                if handoff.get("workerStatus") == "DELEGATE":
+                                    extract_subplan(cwd)
+                                    delegate_blocked.append({"id": "audit", "reason": "pediu outra sub-onda"})
         if worker.get("freeProposal") and status == "succeeded":
             files = extract_files(result_text)
             try:
@@ -6088,6 +6250,13 @@ def run_worker(
         diff_path, diff_error = (
             capture_diff(cwd, worker_dir, worker["isolate"]) if worker["mode"] == "write" else (None, None)
         )
+        if is_delegate and status == "succeeded":
+            has_failed_child = any(
+                child.get("status") != "succeeded" or child.get("acceptance") == "failed"
+                for child in delegate_children
+            )
+            if delegate_blocked or has_failed_child:
+                status = "partial"
         touched = dirty_before = violation = None
         writer_nearby = any(mode == "write" for mode in overlapped.values())
         if before is not None and root is not None and not writer_nearby:
@@ -6131,7 +6300,8 @@ def run_worker(
         finalize_info: Optional[Dict[str, Any]] = None
         fin_metrics: Dict[str, Any] = {}
         needs_finalize = (
-            worker["mode"] == "write"
+            not is_delegate
+            and worker["mode"] == "write"
             and status == "succeeded"
             and worker.get("finalize", True)
             and (not handoff.get("workerStatus") or not handoff.get("workerSummary"))
@@ -6234,6 +6404,22 @@ def run_worker(
                 except (OSError, PlanError, KeyError):
                     pass
         tracker.finish(worker_id, {} if charged_first else metrics)
+        handoff_fields = (
+            {key: value for key, value in handoff.items() if key != "blockedParts"}
+            if is_delegate
+            else handoff
+        )
+        delegate_fields: Dict[str, Any] = {}
+        if is_delegate:
+            delegate_fields = {
+                "children": delegate_children,
+                "blockedParts": delegate_blocked,
+                "delegate": {
+                    "subMasterMetrics": metrics,
+                    "childrenBudget": delegate_children_budget,
+                    "auditReserve": delegate_audit_reserve,
+                },
+            }
         return settle(
             status=status,
             exitCode=exit_code,
@@ -6255,7 +6441,8 @@ def run_worker(
             scopeViolations=scope_violations,
             acceptance=acceptance,
             finalize=finalize_info,
-            **handoff,
+            **handoff_fields,
+            **delegate_fields,
             **details,
         )
     except Exception as error:  # Every worker failure must settle the batch state.
@@ -8109,9 +8296,12 @@ def run_batch(
         requested_run_dir.parent if requested_run_dir and (requested_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
     )
     refresh_usage(policy_path)
-    plan_data = raw_plan if raw_plan is not None else read_json(plan_path)
-    plan = validate_plan(plan_data, plan_path.resolve(), load_policy(policy_path),
-                         strategy_override, policy_path, orchestration, allow_strong=allow_strong)
+    if nested is not None and raw_plan is not None and "requestedStrategy" in raw_plan and "policy" in raw_plan:
+        plan = copy.deepcopy(raw_plan)
+    else:
+        plan_data = raw_plan if raw_plan is not None else read_json(plan_path)
+        plan = validate_plan(plan_data, plan_path.resolve(), load_policy(policy_path),
+                             strategy_override, policy_path, orchestration, allow_strong=allow_strong)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if reuse_worktrees:
         plan["workers"] = [
@@ -8248,7 +8438,8 @@ def run_batch(
             signal.signal(signum, previous)
 
     succeeded = sum(outcome["status"] == "succeeded" for outcome in outcomes)
-    status = "done" if succeeded == len(outcomes) else "partial" if succeeded else "failed"
+    partial_ok = sum(outcome["status"] in ("succeeded", "partial") for outcome in outcomes)
+    status = "done" if succeeded == len(outcomes) else "partial" if partial_ok else "failed"
     if any(outcome["failureKind"] == "stopped" for outcome in outcomes):
         status = "stopped"
     try:
