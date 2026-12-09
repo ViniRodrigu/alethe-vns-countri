@@ -47,7 +47,7 @@ MAX_ATTACHMENTS = 20
 MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024
 MAX_INLINE_ATTACHMENT_BYTES = 200 * 1024
 EXCLUDE_LOCK = threading.Lock()
-RAN_STATUSES = ("succeeded", "failed", "timed_out", "stopped")
+RAN_STATUSES = ("succeeded", "partial", "failed", "timed_out", "stopped")
 ORCHESTRATION_FILE = "orchestration.json"
 JOURNAL_FILE = "journal.jsonl"
 CURRENT_FILE = "current.json"
@@ -3090,6 +3090,7 @@ def validate_plan(
             "worktreeRecipe",
             "strategy",
             "budget",
+            "auditOf",
         }
         if unknown:
             raise PlanError(
@@ -3211,6 +3212,9 @@ def validate_plan(
                 f"worker {worker_id} cannot combine tier {tier} with an explicit model or effort"
             )
         role = optional_name(item.get("role"), f"worker {worker_id}.role")
+        audit_of = item.get("auditOf")
+        if audit_of is not None:
+            audit_of = require_string(audit_of, f"worker {worker_id}.auditOf")
         worker_why = optional_note(item.get("why"), f"worker {worker_id}.why", NOTE_LIMITS["workerWhy"])
         worker_strategy = item.get("strategy")
         if worker_strategy is not None and worker_strategy != DELEGATE_STRATEGY:
@@ -3288,6 +3292,7 @@ def validate_plan(
             "roleProviders": list(settings.get("roles", {}).get(role, [])) if role else [],
             "strategy": worker_strategy,
             "budget": worker_budget,
+            "auditOf": audit_of,
             "task": task,
             "trust": copy.deepcopy(policy["trust"]),
         }
@@ -8696,6 +8701,7 @@ def plan_payload(
                 "claudeSkills": worker["claudeSkills"] if worker["provider"] == "claude" else None,
                 "idleTimeoutSeconds": worker["idleTimeoutSeconds"],
                 "requires": worker.get("requires") or [],
+                "auditOf": worker.get("auditOf"),
                 "telemetry": {
                     "tokenUsage": PROVIDER_CAPABILITIES.get(worker["provider"], {}).get(
                         "tokenUsage", False
@@ -8886,7 +8892,7 @@ def seconds_between(started: Any, finished: Any) -> Optional[float]:
         return None
 
 
-def collect_run(run_dir: Path) -> Dict[str, Any]:
+def collect_run(run_dir: Path, include_children: bool = True) -> Dict[str, Any]:
     state = read_json(run_dir / "state.json")
     if not isinstance(state, dict) or not isinstance(state.get("workers"), dict):
         raise PlanError(f"{run_dir} has no valid state.json")
@@ -8915,6 +8921,31 @@ def collect_run(run_dir: Path) -> Dict[str, Any]:
             handoff = parse_handoff(result_path.read_text(encoding="utf-8", errors="replace"))
         mark = read_optional_json(worker_dir / "mark.json")
         mark = mark if isinstance(mark, dict) and mark.get("mark") in MARKS else {}
+        delegate_info = outcome.get("delegate") if isinstance(outcome.get("delegate"), dict) else None
+        worker_tokens = reported_total_tokens(metrics.get("usage"))
+        if worker_tokens is None and delegate_info and isinstance(delegate_info.get("subMasterMetrics"), dict):
+            worker_tokens = reported_total_tokens(delegate_info["subMasterMetrics"].get("usage"))
+        children: List[Dict[str, Any]] = []
+        if include_children:
+            children_dir = worker_dir / "children"
+            if (children_dir / "state.json").is_file():
+                child_run = collect_run(children_dir, include_children=False)
+                outcome_children = (
+                    {c["id"]: c for c in outcome["children"] if isinstance(c, dict) and isinstance(c.get("id"), str)}
+                    if isinstance(outcome.get("children"), list)
+                    else {}
+                )
+                for child in child_run["workers"]:
+                    extra = outcome_children.get(child["id"], {})
+                    if child.get("acceptance") is None and extra.get("acceptance") is not None:
+                        child["acceptance"] = extra["acceptance"]
+                    if extra.get("conflict") is not None:
+                        child["conflict"] = extra["conflict"]
+                    if extra.get("files") is not None:
+                        child["files"] = extra["files"]
+                children = child_run["workers"]
+            elif isinstance(outcome.get("children"), list):
+                children = [dict(c) for c in outcome["children"] if isinstance(c, dict)]
         workers.append(
             {
                 "id": worker_id,
@@ -8934,7 +8965,7 @@ def collect_run(run_dir: Path) -> Dict[str, Any]:
                 "error": outcome.get("error"),
                 "stderrTail": last_line(stderr_path) if status != "succeeded" else None,
                 "durationSeconds": number(outcome.get("durationSeconds")),
-                "tokens": reported_total_tokens(metrics.get("usage")),
+                "tokens": worker_tokens,
                 "cachedTokens": cached_tokens(metrics.get("usage")),
                 "cacheReadTokens": cached_tokens(metrics.get("usage")),
                 "costByModel": metrics.get("costByModel", {}),
@@ -8958,6 +8989,11 @@ def collect_run(run_dir: Path) -> Dict[str, Any]:
                 "finalize": outcome.get("finalize"),
                 "costCapUsd": number(outcome.get("costCapUsd")),
                 "diffError": outcome.get("diffError"),
+                "acceptance": outcome.get("acceptance"),
+                "auditOf": intent.get("auditOf") or outcome.get("auditOf") or entry.get("auditOf"),
+                "children": children,
+                "blockedParts": list(outcome.get("blockedParts") or []),
+                "delegate": delegate_info,
                 "mark": mark.get("mark"),
                 "markWhy": mark.get("why"),
                 "resultPath": str(result_path) if result_path.is_file() else None,
@@ -8993,6 +9029,24 @@ def collect_run(run_dir: Path) -> Dict[str, Any]:
     }
 
 
+def submaster_tokens(worker: Dict[str, Any]) -> Optional[int]:
+    delegate_info = worker.get("delegate")
+    if isinstance(delegate_info, dict):
+        sub_metrics = delegate_info.get("subMasterMetrics")
+        if isinstance(sub_metrics, dict):
+            tok = reported_total_tokens(sub_metrics.get("usage"))
+            if tok is not None:
+                return tok
+    return worker.get("tokens")
+
+
+def _with_children_sum(worker: Dict[str, Any], key: str) -> Optional[float]:
+    children = worker.get("children") or []
+    if not children:
+        return worker.get(key)
+    return summed([worker.get(key), *(child.get(key) for child in children)])
+
+
 def concerns(worker: Dict[str, Any]) -> List[str]:
     reasons = []
     said = worker["workerStatus"]
@@ -9019,6 +9073,12 @@ def concerns(worker: Dict[str, Any]) -> List[str]:
         reasons.append(
             f"{counted(len(denials), 'tool call')} denied ({listed(sorted(set(denials)))}), so its checks may not have run"
         )
+    children = worker.get("children") or []
+    if children:
+        sub_tok = submaster_tokens(worker)
+        child_toks = [c.get("tokens") for c in children if number(c.get("tokens")) is not None]
+        if sub_tok is not None and child_toks and sub_tok > sum(child_toks):
+            reasons.append("sub-master spent more than its children")
     return reasons
 
 
@@ -9034,8 +9094,8 @@ def value_totals(workers: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         ]
         groups[key] = {
             "workers": [worker["id"] for worker in members],
-            "tokens": summed([worker["tokens"] for worker in members]),
-            "costUsd": summed([worker["costUsd"] for worker in members]),
+            "tokens": summed([_with_children_sum(worker, "tokens") for worker in members]),
+            "costUsd": summed([_with_children_sum(worker, "costUsd") for worker in members]),
         }
     return groups
 
@@ -9062,33 +9122,63 @@ def summed(values: Sequence[Any]) -> Optional[float]:
 def build_report(run_dirs: Sequence[Path], folder: Optional[Path] = None) -> Dict[str, Any]:
     meta = orchestration_meta(folder)
     runs = sorted((collect_run(path) for path in run_dirs), key=lambda run: run["startedAt"] or "")
+    by_worker_id: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
+    for run in runs:
+        run_name = Path(run["runDir"]).name
+        for worker in run["workers"]:
+            by_worker_id.setdefault(worker["id"], []).append((run_name, worker))
+    for run in runs:
+        auditor_run = Path(run["runDir"]).name
+        for worker in run["workers"]:
+            target_id = worker.get("auditOf")
+            if not isinstance(target_id, str) or not target_id:
+                continue
+            candidates = [
+                (rname, cand)
+                for rname, cand in by_worker_id.get(target_id, [])
+                if cand is not worker
+            ]
+            if candidates:
+                target_run, target_worker = candidates[-1]
+                target_worker["auditedBy"] = f"{auditor_run}/{worker['id']}"
+                worker["executedBy"] = f"{target_run}/{target_worker['id']}"
     workers = [worker for run in runs for worker in run["workers"]]
+    all_executors = []
+    for worker in workers:
+        all_executors.append(worker)
+        for child in worker.get("children") or []:
+            all_executors.append(child)
     ran = [
         worker
-        for worker in workers
-        if worker["status"] == "succeeded"
-        or (worker["status"] in RAN_STATUSES and worker["transcriptBytes"])
+        for worker in all_executors
+        if worker.get("status") == "succeeded"
+        or (worker.get("status") in RAN_STATUSES and worker.get("transcriptBytes"))
     ]
     labels: List[str] = []
-    for worker in workers:
-        if worker["label"] and worker["label"] not in labels:
-            labels.append(worker["label"])
+    for worker in all_executors:
+        label = worker.get("label") or worker.get("provider")
+        if label and label not in labels:
+            labels.append(label)
     statuses: Dict[str, int] = {}
     for worker in workers:
         statuses[worker["status"]] = statuses.get(worker["status"], 0) + 1
     by_provider = {
         label: {
-            "workers": sum(worker["label"] == label for worker in workers),
-            "seconds": summed([w["durationSeconds"] for w in workers if w["label"] == label]),
-            "tokens": summed([w["tokens"] for w in workers if w["label"] == label]),
-            "costUsd": summed([w["costUsd"] for w in workers if w["label"] == label]),
+            "workers": sum((worker.get("label") or worker.get("provider")) == label for worker in all_executors),
+            "seconds": summed([w.get("durationSeconds") for w in all_executors if (w.get("label") or w.get("provider")) == label]),
+            "tokens": summed([w.get("tokens") for w in all_executors if (w.get("label") or w.get("provider")) == label]),
+            "costUsd": summed([w.get("costUsd") for w in all_executors if (w.get("label") or w.get("provider")) == label]),
         }
         for label in labels
     }
 
     def silent(key: str) -> List[str]:
-        reporting = {w["label"] for w in workers if w[key] is not None}
-        return sorted({w["label"] for w in ran if w["label"] not in reporting})
+        reporting = {w.get("label") or w.get("provider") for w in all_executors if w.get(key) is not None}
+        return sorted({
+            w.get("label") or w.get("provider")
+            for w in ran
+            if (w.get("label") or w.get("provider")) and (w.get("label") or w.get("provider")) not in reporting
+        })
 
     changed = [worker for worker in workers if worker["diff"]]
     attention = [worker for worker in workers if worker["status"] != "succeeded" or concerns(worker)]
@@ -9120,18 +9210,22 @@ def build_report(run_dirs: Sequence[Path], folder: Optional[Path] = None) -> Dic
             "workers": len(workers),
             "statuses": statuses,
             "wallSeconds": summed([run["wallSeconds"] for run in runs]),
-            "workerSeconds": summed([worker["durationSeconds"] for worker in workers]),
+            "workerSeconds": summed([worker.get("durationSeconds") for worker in all_executors]),
             "calls": int(sum(number(run["budgetUsage"].get("calls")) or 0 for run in runs)),
             "workerStatuses": said,
-            "tokens": summed([worker["tokens"] for worker in workers]),
-            "cachedTokens": summed([worker["cachedTokens"] for worker in workers]),
-            "cacheReadTokens": summed([worker["cachedTokens"] for worker in workers]),
+            "tokens": summed([worker.get("tokens") for worker in all_executors]),
+            "cachedTokens": summed([worker.get("cachedTokens") for worker in all_executors]),
+            "cacheReadTokens": summed([worker.get("cachedTokens") for worker in all_executors]),
             "tokensNotReportedBy": silent("tokens"),
-            "costUsd": summed([worker["costUsd"] for worker in workers]),
-            "costReportedBy": sorted({w["label"] for w in workers if w["costUsd"] is not None}),
+            "costUsd": summed([worker.get("costUsd") for worker in all_executors]),
+            "costReportedBy": sorted({
+                w.get("label") or w.get("provider")
+                for w in all_executors
+                if w.get("costUsd") is not None and (w.get("label") or w.get("provider"))
+            }),
             "costNotReportedBy": silent("costUsd"),
-            "transcriptBytes": sum(worker["transcriptBytes"] for worker in workers),
-            "resultBytes": sum(worker["resultBytes"] for worker in workers),
+            "transcriptBytes": sum(worker.get("transcriptBytes", 0) for worker in all_executors),
+            "resultBytes": sum(worker.get("resultBytes", 0) for worker in all_executors),
             "changes": {
                 "writers": len(changed),
                 "files": sum(worker["diff"]["files"] for worker in changed),
@@ -9214,6 +9308,17 @@ def human_count(value: Optional[float]) -> str:
     return "-" if value is None else f"{int(value):,}"
 
 
+def compact_tokens(value: Optional[float]) -> str:
+    if value is None:
+        return "-"
+    num = float(value)
+    if num >= 1_000_000:
+        return f"{num / 1_000_000:.1f}M"
+    if num >= 1_000:
+        return f"{num / 1_000:.0f}k" if num >= 10_000 else f"{num / 1_000:.1f}k"
+    return str(int(round(num)))
+
+
 def local_time(stamp: Any) -> Optional[dt.datetime]:
     try:
         return dt.datetime.fromisoformat(stamp).astimezone()
@@ -9260,13 +9365,15 @@ def ran_on(worker: Dict[str, Any]) -> str:
 
 
 def status_text(worker: Dict[str, Any]) -> str:
-    parts = [worker["status"].replace("_", " ")]
-    if worker["workerStatus"] and worker["workerStatus"] != "DONE":
+    parts = [str(worker.get("status") or "unknown").replace("_", " ")]
+    if worker.get("workerStatus") and worker["workerStatus"] != "DONE":
         parts.append(worker["workerStatus"].replace("_", " ").lower())
-    if worker["verdict"]:
+    if worker.get("verdict"):
         parts.append(worker["verdict"].replace("_", " ").lower())
-    if worker["readOnlyViolation"]:
+    if worker.get("readOnlyViolation"):
         parts.append("wrote while read-only")
+    if worker.get("blockedParts"):
+        parts.append(f"{len(worker['blockedParts'])} blocked")
     return ", ".join(parts)
 
 
@@ -9444,6 +9551,18 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 human_cost(worker["costUsd"]),
             ]
             lines.append("| " + " | ".join(row) + " |")
+            for child in worker.get("children") or []:
+                c_row = [f"↳ `{child['id']}`"] + ([""] if with_role else [])
+                c_row += [
+                    cell(ran_on(child)),
+                    mode_text(child),
+                    status_text(child),
+                    human_seconds(child.get("durationSeconds")),
+                    human_count(child.get("tokens")),
+                    human_count(child.get("cachedTokens")),
+                    human_cost(child.get("costUsd")),
+                ]
+                lines.append("| " + " | ".join(c_row) + " |")
         lines.append("")
         for worker in run["workers"]:
             detail = []
@@ -9470,6 +9589,15 @@ def render_markdown(report: Dict[str, Any]) -> str:
             if worker["mark"]:
                 marked = f"Marked {worker['mark']}"
                 detail.append(marked + (f": {cell(worker['markWhy'])}." if worker["markWhy"] else "."))
+            if worker.get("auditedBy"):
+                detail.append(f"Audited by `{worker['auditedBy']}`.")
+            if worker.get("executedBy"):
+                detail.append(f"Executed by `{worker['executedBy']}`.")
+            if worker.get("blockedParts"):
+                blocked_ids = ", ".join(str(part.get("id") or "?") for part in worker["blockedParts"])
+                detail.append(f"Blocked parts: {cell(blocked_ids)}.")
+            if worker.get("children"):
+                detail.append(f"Children: {len(worker['children'])}.")
             fin = worker.get("finalize")
             if isinstance(fin, dict) and fin.get("changedFiles"):
                 detail.append(
@@ -9602,6 +9730,17 @@ def render_brief(report: Dict[str, Any]) -> str:
             dur = worker.get("durationSeconds")
             dur_str = f"{int(round(dur))}s" if dur is not None else "-s"
             cost_str = f"  {human_cost(worker['costUsd'])}" if worker.get("costUsd") is not None else ""
+            children = worker.get("children") or []
+            delegate_str = ""
+            if children:
+                sub_tok = submaster_tokens(worker)
+                child_tok_sum = summed([c.get("tokens") for c in children])
+                total_tok = summed([sub_tok, child_tok_sum])
+                delegate_str = f"  {compact_tokens(total_tok)} tok  (sub-mestre {compact_tokens(sub_tok)})"
+            audit_str = ""
+            if worker.get("auditedBy"):
+                audit_id = str(worker["auditedBy"]).rsplit("/", 1)[-1]
+                audit_str = f"  auditado por {audit_id}"
             note_raw = worker.get("summary") or (str(worker["error"]).splitlines()[0] if worker.get("error") else "")
             note = " ".join(str(note_raw).split())
             if len(note) > 140:
@@ -9609,7 +9748,7 @@ def render_brief(report: Dict[str, Any]) -> str:
             tail_note = f"  — {note}" if note else ""
             lines.append(
                 f"{worker['id']}  {provider}/{model}  {w_status}  acceptance {acc_label}  "
-                f"{diff_str}  {dur_str}{cost_str}{tail_note}"
+                f"{diff_str}  {dur_str}{cost_str}{delegate_str}{audit_str}{tail_note}"
             )
             if worker.get("status") != "succeeded" and isinstance(acceptance, dict):
                 acc_tail = str(acceptance.get("tail") or "")
@@ -9619,6 +9758,28 @@ def render_brief(report: Dict[str, Any]) -> str:
                     if len(tail_line) > 200:
                         tail_line = tail_line[:197].rstrip() + "..."
                     lines.append(f"  {tail_line}")
+            for idx, child in enumerate(children):
+                prefix = "  \u2514 " if idx == len(children) - 1 else "  \u251c "
+                c_prov = child.get("provider") or "?"
+                c_model = (
+                    child.get("model")
+                    or (", ".join(child["billedModels"]) if child.get("billedModels") else None)
+                    or "default"
+                )
+                c_status = child.get("status") or "unknown"
+                if child.get("failureKind"):
+                    c_status += f" {child['failureKind']}"
+                c_acc_val = child.get("acceptance")
+                if isinstance(c_acc_val, dict) and "passed" in c_acc_val:
+                    c_acc = "pass" if c_acc_val.get("passed") else "fail"
+                elif c_acc_val in ("passed", "failed"):
+                    c_acc = "pass" if c_acc_val == "passed" else "fail"
+                else:
+                    c_acc = "none"
+                c_tok = compact_tokens(child.get("tokens"))
+                lines.append(
+                    f"{prefix}{child['id']}  {c_prov}/{c_model}  {c_status}  acceptance {c_acc}  {c_tok} tok"
+                )
     if runs:
         lines.append(runs[-1]["runDir"])
     return "\n".join(lines) + "\n"

@@ -164,6 +164,7 @@
         "strategy": {
           "const": "delegate"
         },
+        "auditOf": { "type": "string", "minLength": 1 },
         "budget": {
           "type": "object",
           "additionalProperties": false,
