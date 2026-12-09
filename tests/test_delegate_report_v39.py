@@ -318,6 +318,47 @@ class DelegateReportTest(unittest.TestCase):
         brief = runner.render_brief(report)
         self.assertIn("auditado por u1-audit", brief)
 
+    def test_fallback_children_render_markdown(self):
+        import shutil
+
+        run_dir = _make_fake_delegate_run(self.root / "run-fallback")
+        u_dir = run_dir / "workers" / "u-big"
+        shutil.rmtree(u_dir / "children")
+        outcome_path = u_dir / "outcome.json"
+        outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+        outcome["children"] = [
+            {
+                "id": "p1-model",
+                "provider": "agy",
+                "model": "gemini-4-hydrogen-medium",
+                "status": "succeeded",
+                "acceptance": "passed",
+                "files": ["src/a.py"],
+                "conflict": None,
+                "summary": "p1 summary",
+            },
+            {
+                "id": "p2-service",
+                "provider": "codex",
+                "model": None,
+                "status": "failed",
+                "acceptance": "failed",
+                "files": [],
+                "conflict": "patch failed",
+                "summary": "p2 summary",
+            },
+        ]
+        _write_json(outcome_path, outcome)
+        report = runner.build_report([run_dir])
+        markdown = runner.render_markdown(report)
+        self.assertIn("`p1-model`", markdown)
+        self.assertIn("gemini-4-hydrogen-medium", markdown)
+        self.assertIn("`p2-service`", markdown)
+        self.assertIn("default model", markdown)
+        brief = runner.render_brief(report)
+        self.assertIn("p1-model", brief)
+        self.assertIn("p2-service", brief)
+
 
 if __name__ == "__main__":
     unittest.main()

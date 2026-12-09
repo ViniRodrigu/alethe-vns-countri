@@ -386,6 +386,8 @@ AUDIT_PROMPT_HEADER = (
     "and reply with STATUS: DONE|DONE_WITH_CONCERNS|BLOCKED|NEEDS_CONTEXT, SUMMARY: <one sentence>, "
     "and BLOCKED: <part-id>: <reason> for each unresolved part.\n\nChildren:"
 )
+AUDIT_FILES_CHAR_LIMIT = 300
+AUDIT_CONFLICT_CHAR_LIMIT = 400
 
 
 class PlanError(ValueError):
@@ -2990,6 +2992,7 @@ def validate_plan(
     policy_path: Optional[Path] = None,
     orchestration: Optional[Path] = None,
     allow_strong: bool = False,
+    extra_cwd_roots: Sequence[Path] = (),
 ) -> Dict[str, Any]:
     settings = playbook_settings(policy_path)
     policy = validate_policy(policy or DEFAULT_POLICY)
@@ -3001,7 +3004,11 @@ def validate_plan(
             pass
     lead = routing.lead_family(os.environ, policy, available_builtin_providers())
     lead_root = checkout_root(Path.cwd()) or Path.cwd().resolve()
-    cwd_roots = [lead_root, *(Path(root) for root in policy["trust"]["cwdRoots"])]
+    cwd_roots = [
+        lead_root,
+        *(Path(root) for root in policy["trust"]["cwdRoots"]),
+        *(Path(root).expanduser().resolve() for root in extra_cwd_roots),
+    ]
     orchestration = orchestration or current_folder()
     if not isinstance(raw, dict):
         raise PlanError("plan must be a JSON object")
@@ -3399,7 +3406,7 @@ def extract_subplan(worktree: Path) -> Tuple[Optional[Any], Optional[str]]:
         return None, None
     try:
         text = subplan_path.read_text(encoding="utf-8")
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         return None, f"cannot read {SUBPLAN_FILE}: {error}"
     finally:
         try:
@@ -3479,6 +3486,124 @@ def remaining_delegate_budget(budget: Dict[str, Any], unit_tracker: "BudgetTrack
     return remaining
 
 
+def _strip_dot_slash(pattern: str) -> str:
+    text = re.sub(r"/+", "/", pattern.replace("\\", "/"))
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
+def _normalize_glob_for_containment(pattern: str) -> str:
+    text = re.sub(r"/+", "/", pattern.replace("\\", "/"))
+    anchored = "/" in text
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if not parts:
+        parts = ["."]
+    norm = "/".join(parts)
+    if not anchored and norm != "**":
+        return "**/" + norm
+    return norm
+
+
+def _compile_glob_nfa(norm: str) -> Tuple[List[Dict[str, Any]], int]:
+    icase = os.name == "nt"
+    states: List[Dict[str, Any]] = []
+
+    def new_state() -> int:
+        states.append({"eps": set(), "any": set(), "non_slash": set(), "chars": {}})
+        return len(states) - 1
+
+    cur = new_state()
+    idx = 0
+    while idx < len(norm):
+        if norm.startswith("**/", idx):
+            s_in = new_state()
+            nxt = new_state()
+            states[cur]["eps"].add(nxt)
+            states[cur]["non_slash"].add(s_in)
+            states[cur]["chars"].setdefault("/", set()).add(cur)
+            states[s_in]["non_slash"].add(s_in)
+            states[s_in]["chars"].setdefault("/", set()).add(cur)
+            cur = nxt
+            idx += 3
+        elif norm.startswith("**", idx):
+            states[cur]["any"].add(cur)
+            idx += 2
+        elif norm[idx] == "*":
+            states[cur]["non_slash"].add(cur)
+            idx += 1
+        elif norm[idx] == "?":
+            nxt = new_state()
+            states[cur]["non_slash"].add(nxt)
+            cur = nxt
+            idx += 1
+        else:
+            ch = norm[idx]
+            key = ch.lower() if icase and ch != "/" else ch
+            nxt = new_state()
+            states[cur]["chars"].setdefault(key, set()).add(nxt)
+            cur = nxt
+            idx += 1
+    return states, cur
+
+
+def _nfa_eps_closure(states: Sequence[Dict[str, Any]], seed: Iterable[int]) -> set:
+    closure = set(seed)
+    stack = list(closure)
+    while stack:
+        state = stack.pop()
+        for nxt in states[state]["eps"]:
+            if nxt not in closure:
+                closure.add(nxt)
+                stack.append(nxt)
+    return closure
+
+
+def _nfa_step(states: Sequence[Dict[str, Any]], current: Iterable[int], sym: Optional[str]) -> set:
+    reached = set()
+    for state in current:
+        node = states[state]
+        reached.update(node["any"])
+        if sym != "/":
+            reached.update(node["non_slash"])
+        if sym is not None:
+            reached.update(node["chars"].get(sym, ()))
+    return _nfa_eps_closure(states, reached)
+
+
+def pattern_contained_in(child_pattern: str, parent_pattern: str) -> bool:
+    """Return True iff every path matched by child_pattern is structurally contained in parent_pattern."""
+    c_norm = _normalize_glob_for_containment(child_pattern)
+    p_norm = _normalize_glob_for_containment(parent_pattern)
+    c_nfa, c_accept = _compile_glob_nfa(c_norm)
+    p_nfa, p_accept = _compile_glob_nfa(p_norm)
+    alphabet: List[Optional[str]] = sorted(
+        {sym for node in (*c_nfa, *p_nfa) for sym in node["chars"]} | {"/"}
+    )
+    alphabet.append(None)
+    p_start = frozenset(_nfa_eps_closure(p_nfa, (0,)))
+    c_start = _nfa_eps_closure(c_nfa, (0,))
+    visited = {(cs, p_start) for cs in c_start}
+    stack = list(visited)
+    while stack:
+        cs, p_dfa = stack.pop()
+        if cs == c_accept and p_accept not in p_dfa:
+            return False
+        for sym in alphabet:
+            c_nexts = _nfa_step(c_nfa, (cs,), sym)
+            if not c_nexts:
+                continue
+            p_next = frozenset(_nfa_step(p_nfa, p_dfa, sym))
+            for c_next in c_nexts:
+                pair = (c_next, p_next)
+                if pair not in visited:
+                    if len(visited) >= 10000:
+                        return False
+                    visited.add(pair)
+                    stack.append(pair)
+    return True
+
+
 def validate_subplan(
     raw: Any,
     parent: Dict[str, Any],
@@ -3509,14 +3634,21 @@ def validate_subplan(
                 f"subplan budget.{key} ({value}) exceeds available ({limit})"
             )
     candidate["budget"] = {**available, **sub_budget}
+    extra_roots = [base_cwd]
+    if parent.get("cwd"):
+        extra_roots.append(Path(parent["cwd"]))
     plan = validate_plan(
         candidate,
         base_cwd / SUBPLAN_FILE,
         policy=policy,
         policy_path=policy_path,
         allow_strong=False,
+        extra_cwd_roots=extra_roots,
     )
-    parent_allowed = (parent.get("pathGuard") or {}).get("allowed")
+    parent_guard = parent.get("pathGuard")
+    parent_allowed = parent_guard.get("allowed") if isinstance(parent_guard, dict) else None
+    parent_forbidden = list(parent_guard.get("forbidden") or []) if isinstance(parent_guard, dict) else []
+    parent_frozen = list(parent_guard.get("frozen") or []) if isinstance(parent_guard, dict) else []
     for worker in plan["workers"]:
         if worker.get("strategy") is not None:
             raise PlanError(
@@ -3526,17 +3658,53 @@ def validate_subplan(
             raise PlanError(f"child worker {worker['id']} cannot use tier strong")
         if not worker.get("isolate"):
             raise PlanError(f"child worker {worker['id']} must use isolate: true")
+        child_guard = worker.get("pathGuard")
+        child_allowed = child_guard.get("allowed") if isinstance(child_guard, dict) else None
+        child_forbidden = list(child_guard.get("forbidden") or []) if isinstance(child_guard, dict) else []
+        child_frozen = list(child_guard.get("frozen") or []) if isinstance(child_guard, dict) else []
         if parent_allowed is not None:
-            child_allowed = (worker.get("pathGuard") or {}).get("allowed")
             if not child_allowed:
                 raise PlanError(
                     f"child worker {worker['id']} must set allowedPaths within parent allowedPaths"
                 )
             for pattern in child_allowed:
-                if not matches_any(pattern, parent_allowed):
+                if not any(pattern_contained_in(pattern, allowed) for allowed in parent_allowed):
                     raise PlanError(
                         f"child worker {worker['id']} allowedPaths {pattern!r} is outside parent allowedPaths"
                     )
+        if parent_guard is not None:
+            for pattern in child_allowed or ():
+                if any(pattern_contained_in(pattern, forbidden) for forbidden in parent_forbidden):
+                    raise PlanError(
+                        f"child worker {worker['id']} allowedPaths {pattern!r} matches parent forbiddenPaths"
+                    )
+                if (
+                    not any(char in pattern for char in "*?[")
+                    and any(pattern_contained_in(pattern, frozen) for frozen in parent_frozen)
+                    and (base_cwd / _strip_dot_slash(pattern)).exists()
+                ):
+                    raise PlanError(
+                        f"child worker {worker['id']} allowedPaths {pattern!r} targets an existing frozen path"
+                    )
+            for forbidden in parent_forbidden:
+                if not any(pattern_contained_in(forbidden, cf) for cf in child_forbidden):
+                    raise PlanError(
+                        f"child worker {worker['id']} forbiddenPaths drops parent forbidden rule {forbidden!r}"
+                    )
+            for frozen in parent_frozen:
+                if not any(pattern_contained_in(frozen, cz) for cz in [*child_frozen, *child_forbidden]):
+                    raise PlanError(
+                        f"child worker {worker['id']} forbiddenPaths drops parent frozen rule {frozen!r}"
+                    )
+        if isinstance(child_guard, dict) and child_allowed:
+            normalized_allowed = [
+                _strip_dot_slash(p) if "/" in _strip_dot_slash(p) else p
+                for p in child_allowed
+            ]
+            child_guard["allowed"] = normalized_allowed
+            child_guard["literalAllowed"] = sorted(
+                p for p in normalized_allowed if not any(char in p for char in "*?[")
+            )
     return plan
 
 
@@ -5955,14 +6123,42 @@ def format_audit_prompt(children: Sequence[Dict[str, Any]]) -> str:
     """Format the audit resume prompt header followed by one summary line per child."""
     lines = [AUDIT_PROMPT_HEADER]
     for child in children:
+        cid = child["id"]
+        patch_ref = f"children/workers/{cid}/diff.patch"
         acc = child.get("acceptance") or "none"
-        files = ",".join(child.get("files") or []) or "none"
+        raw_files = list(child.get("files") or [])
+        if not raw_files:
+            files = "none"
+        else:
+            kept_files: List[str] = []
+            used_len = 0
+            for path in raw_files:
+                sep = 1 if kept_files else 0
+                if kept_files and used_len + sep + len(path) > AUDIT_FILES_CHAR_LIMIT:
+                    break
+                if not kept_files and len(path) > AUDIT_FILES_CHAR_LIMIT:
+                    kept_files.append(path[: max(1, AUDIT_FILES_CHAR_LIMIT - 3)] + "...")
+                    break
+                kept_files.append(path)
+                used_len += sep + len(path)
+            files = ",".join(kept_files)
+            if len(kept_files) < len(raw_files) or files.endswith("..."):
+                omitted = len(raw_files) - len(kept_files)
+                extra = f"+{omitted} more, " if omitted > 0 else ""
+                files += f",...({extra}see {patch_ref})"
         raw_conflict = child.get("conflict")
-        conflict = " ".join(str(raw_conflict).split()) if raw_conflict else "none"
+        if raw_conflict:
+            conflict = " ".join(str(raw_conflict).split())
+            if len(conflict) > AUDIT_CONFLICT_CHAR_LIMIT:
+                suffix = f"... (truncated; see {patch_ref})"
+                head_len = max(0, AUDIT_CONFLICT_CHAR_LIMIT - len(suffix))
+                conflict = conflict[:head_len].rstrip() + suffix
+        else:
+            conflict = "none"
         raw_summary = child.get("summary")
         summary = " ".join(str(raw_summary).split()) if raw_summary else "-"
         lines.append(
-            f"{child['id']} {child.get('status') or 'unknown'} aceite={acc} "
+            f"{cid} {child.get('status') or 'unknown'} aceite={acc} "
             f"arquivos={files} conflito={conflict} SUMMARY: {summary}"
         )
     return "\n".join(lines) + "\n"
@@ -6424,6 +6620,8 @@ def run_worker(
                                     if handoff.get("workerStatus") == "DELEGATE":
                                         extract_subplan(cwd)
                                         delegate_blocked.append({"id": "audit", "reason": "pediu outra sub-onda"})
+        if is_delegate:
+            extract_subplan(cwd)
         if worker.get("freeProposal") and status == "succeeded":
             files = extract_files(result_text)
             try:
@@ -9340,6 +9538,8 @@ def concerns(worker: Dict[str, Any]) -> List[str]:
         child_toks = [c.get("tokens") for c in children if number(c.get("tokens")) is not None]
         if sub_tok is not None and child_toks and sub_tok > sum(child_toks):
             reasons.append("sub-master spent more than its children")
+    elif worker.get("delegate") and worker.get("status") == "succeeded":
+        reasons.append("delegate unit completed without delegating any children")
     return reasons
 
 
@@ -9608,19 +9808,19 @@ def change_text(diff: Dict[str, int]) -> str:
 
 
 def ran_on(worker: Dict[str, Any]) -> str:
-    provider = worker["provider"] or "?"
-    requested = worker["requestedProvider"]
-    head = worker["label"] or provider
+    provider = worker.get("provider") or "?"
+    requested = worker.get("requestedProvider")
+    head = worker.get("label") or provider
     if requested and requested not in ("auto", provider):
         head = f"{requested} -> {head}"
     parts = [head]
-    if worker["model"]:
+    if worker.get("model"):
         parts.append(worker["model"])
-    elif worker["billedModels"]:
+    elif worker.get("billedModels"):
         parts.append(", ".join(worker["billedModels"]))
     elif provider != "custom":
         parts.append("default model")
-    if worker["effort"]:
+    if worker.get("effort"):
         parts.append(worker["effort"])
     return ", ".join(parts)
 
@@ -9682,9 +9882,10 @@ def verb_for(names: Sequence[str], singular: str, plural: str) -> str:
 
 
 def mode_text(worker: Dict[str, Any]) -> str:
-    if worker["mode"] == "write":
-        return "write, worktree" if worker["isolate"] else "write"
-    return "read" if worker["mode"] == "read-only" else "-"
+    mode = worker.get("mode")
+    if mode == "write":
+        return "write, worktree" if worker.get("isolate") else "write"
+    return "read" if mode == "read-only" else "-"
 
 
 def budget_text(run: Dict[str, Any]) -> Optional[str]:

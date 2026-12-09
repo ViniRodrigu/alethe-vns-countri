@@ -144,7 +144,7 @@ def main() -> int:
             payload["total_cost_usd"] = total_cost
         print(json.dumps(payload))
         return 0
-    if mode in ("delegate-ok", "delegate-bad-scope", "delegate-twice", "delegate-blocked"):
+    if mode in ("delegate-ok", "delegate-bad-scope", "delegate-twice", "delegate-blocked", "delegate-bad-utf8", "delegate-direct-done"):
         extra_args = sys.argv[2:]
         input_tokens = 30
         output_tokens = 15
@@ -174,12 +174,24 @@ def main() -> int:
         if is_retry and stop_on_retry is not None:
             stop_on_retry.write_text("stop\n", encoding="utf-8")
             time.sleep(1.5)
-        if mode == "delegate-ok" and is_audit:
+        if mode in ("delegate-ok", "delegate-bad-utf8") and is_audit:
             text = "STATUS: DONE\nSUMMARY: audited and consolidated"
         elif mode == "delegate-blocked" and is_audit:
             text = "STATUS: DONE\nSUMMARY: partial integration\nBLOCKED: p2: aceite falhou"
         elif mode == "delegate-twice" and is_audit:
             text = "STATUS: DELEGATE\nSUMMARY: requesting a second sub-wave"
+        elif mode == "delegate-bad-utf8" and not is_retry:
+            subplan_path = Path(".alethe/subplan.json")
+            subplan_path.parent.mkdir(parents=True, exist_ok=True)
+            subplan_path.write_bytes(b"\xff\xfe{invalid")
+            text = "STATUS: DELEGATE\nSUMMARY: wrote subplan"
+        elif mode == "delegate-direct-done":
+            subplan_path = Path(".alethe/subplan.json")
+            subplan_path.parent.mkdir(parents=True, exist_ok=True)
+            subplan_path.write_text('{"version": 1, "strategy": "parallel", "workers": []}', encoding="utf-8")
+            Path("src/direct.txt").parent.mkdir(parents=True, exist_ok=True)
+            Path("src/direct.txt").write_text("direct edit\n", encoding="utf-8")
+            text = "STATUS: DONE\nSUMMARY: coded directly"
         else:
             if subplan_src is not None:
                 subplan = json.loads(subplan_src.read_text(encoding="utf-8"))

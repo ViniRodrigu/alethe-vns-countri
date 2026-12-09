@@ -743,6 +743,49 @@ class DelegateFlowTest(Base):
         )
         self.assertEqual(runner.cleanup_refusal(orch, time.time() + 100, []), "open worktree")
 
+    def test_invalid_utf8_subplan_retries_and_succeeds(self):
+        code, err, outcome, worker_dir = self._run_delegate("bad-utf8", "delegate-bad-utf8")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(outcome["status"], "succeeded")
+        retry_prompt = worker_dir / "subplan-retry-prompt.txt"
+        self.assertTrue(retry_prompt.is_file())
+        self.assertIn("cannot read .alethe/subplan.json", retry_prompt.read_text(encoding="utf-8"))
+        self.assertEqual([c["id"] for c in outcome["children"]], ["p1"])
+        self.assertIn("src/p1.txt", (worker_dir / "diff.patch").read_text(encoding="utf-8"))
+
+    def test_delegate_ignoring_status_cleans_subplan_and_warns(self):
+        code, err, outcome, worker_dir = self._run_delegate("direct-done", "delegate-direct-done")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(outcome["status"], "succeeded")
+        self.assertEqual(outcome["scopeViolations"], [])
+        self.assertFalse((Path(outcome["worktree"]) / runner.SUBPLAN_FILE).exists())
+        diff_text = (worker_dir / "diff.patch").read_text(encoding="utf-8")
+        self.assertIn("src/direct.txt", diff_text)
+        self.assertNotIn("subplan.json", diff_text)
+        report = runner.build_report([worker_dir.parent.parent])
+        worker = report["runs"][0]["workers"][0]
+        self.assertIn("delegate unit completed without delegating any children", runner.concerns(worker))
+
+    def test_audit_prompt_caps_large_conflict_and_files(self):
+        many_files = [f"src/module_{i:03d}/component_{i:03d}.py" for i in range(300)]
+        huge_conflict = "error: patch failed: " + ("x" * 40000)
+        prompt = runner.format_audit_prompt(
+            [
+                {
+                    "id": "p1",
+                    "status": "succeeded",
+                    "acceptance": "passed",
+                    "files": many_files,
+                    "conflict": huge_conflict,
+                    "summary": "edited many files",
+                }
+            ]
+        )
+        self.assertLess(len(prompt), runner.ARGUMENT_PROMPT_LIMIT)
+        self.assertLess(runner.argument_length(prompt), runner.ARGUMENT_PROMPT_LIMIT)
+        self.assertIn("children/workers/p1/diff.patch", prompt)
+        self.assertIn("truncated", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
