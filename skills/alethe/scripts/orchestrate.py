@@ -4411,12 +4411,13 @@ def watch_process(
     timeout: int,
     idle_timeout: Optional[int],
     logs: Sequence[Path],
-    state: "BatchState",
+    state: Optional["BatchState"],
+    stop_path: Optional[Path] = None,
 ) -> Tuple[int, Optional[str]]:
     started = time.monotonic()
     last_size = 0
     last_change = last_refresh = started
-    stop_path = state.path.parent / STOP_FILE
+    stop_file = stop_path or (state.path.parent / STOP_FILE if state is not None else None)
     while True:
         remaining = timeout - (time.monotonic() - started)
         if remaining <= 0:
@@ -4424,10 +4425,10 @@ def watch_process(
             return exit_code_of(process), "timed_out"
         try:
             code = process.wait(timeout=min(POLL_SECONDS, remaining))
-            return code, "stopped" if stop_path.exists() else None
+            return code, "stopped" if stop_file is not None and stop_file.exists() else None
         except subprocess.TimeoutExpired:
             pass
-        if stop_path.exists():
+        if stop_file is not None and stop_file.exists():
             stop_process_tree(process)
             return exit_code_of(process), "stopped"
         now = time.monotonic()
@@ -4437,7 +4438,7 @@ def watch_process(
         if idle_timeout is not None and now - last_change >= idle_timeout:
             stop_process_tree(process)
             return exit_code_of(process), "stalled"
-        if now - last_refresh >= STATE_REFRESH_SECONDS:
+        if state is not None and now - last_refresh >= STATE_REFRESH_SECONDS:
             last_refresh = now
             try:
                 state.update_worker(worker_id, {"outputBytes": size, "idleSeconds": round(now - last_change)})
@@ -5502,6 +5503,121 @@ def merge_worker_metrics(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[st
     return merged
 
 
+def resume_session_turn(
+    worker: Dict[str, Any],
+    session_id: str,
+    prompt: str,
+    worker_dir: Path,
+    run_dir: Path,
+    cwd: Path,
+    tag: str,
+    tracker: BudgetTracker,
+    policy: Dict[str, Any],
+    *,
+    help_cache: Optional[Dict[str, str]] = None,
+    help_lock: Optional[threading.Lock] = None,
+    registry: Optional[ProcessRegistry] = None,
+    state: Optional[BatchState] = None,
+) -> Dict[str, Any]:
+    """Run one resumed turn for an existing worker session, charging budget and returning turn results."""
+    if not PROVIDER_CAPABILITIES.get(worker["provider"], {}).get("resume"):
+        return {"status": "skipped", "reason": "no resume", "text": "", "sessionId": None, "metrics": {}, "changed": []}
+    if not session_id:
+        return {"status": "skipped", "reason": "no sessionId", "text": "", "sessionId": None, "metrics": {}, "changed": []}
+    if (run_dir / STOP_FILE).exists():
+        return {"status": "skipped", "reason": "stopped on request", "text": "", "sessionId": None, "metrics": {}, "changed": []}
+
+    worker_id = worker["id"]
+    refusal, cost_cap = tracker.admit(worker_id, worker["provider"] == "claude")
+    if refusal is not None:
+        return {"status": "skipped", "reason": refusal, "text": "", "sessionId": None, "metrics": {}, "changed": []}
+
+    cache = help_cache if help_cache is not None else {}
+    lock = help_lock if help_lock is not None else threading.Lock()
+    proc_registry = registry if registry is not None else ProcessRegistry()
+    process: Optional[subprocess.Popen] = None
+    turn_metrics: Dict[str, Any] = {}
+    changed: List[str] = []
+    prior_result: Optional[bytes] = None
+    turn_result_path: Optional[Path] = None
+    try:
+        turn_root = checkout_root(cwd)
+        turn_before = checkout_snapshot(turn_root, ignore=[run_dir]) if turn_root else None
+        turn_worker = {**worker, "resume": session_id, "task": prompt}
+        turn_stdout = worker_dir / f"{tag}-stdout.log"
+        turn_stderr = worker_dir / f"{tag}-stderr.log"
+        (worker_dir / f"{tag}-prompt.txt").write_text(prompt, encoding="utf-8")
+        turn_timeout = worker["timeoutSeconds"]
+        remaining_wall = tracker.remaining_wall()
+        if remaining_wall is not None:
+            turn_timeout = max(1, int(min(turn_timeout, remaining_wall)))
+        turn_args, stdin_prompt, output_format, turn_result_path = build_invocation(
+            turn_worker, cwd, worker_dir, cache, lock, turn_timeout, cost_cap
+        )
+        if turn_result_path.is_file():
+            prior_result = turn_result_path.read_bytes()
+            turn_result_path.unlink()
+        with turn_stdout.open("wb") as out_file, turn_stderr.open("wb") as err_file:
+            stdin_mode = subprocess.PIPE if stdin_prompt else subprocess.DEVNULL
+            env = worker_environment(worker["provider"], worker.get("trust"))
+            process = start_process(turn_args, cwd, stdin_mode, out_file, err_file, env)
+            proc_registry.add(process)
+            if stdin_prompt and process.stdin is not None:
+                feed_stdin(process.stdin, prompt.encode("utf-8"))
+            exit_code, ended = watch_process(
+                process, worker_id, turn_timeout,
+                None if worker["provider"] == "agy" else worker["idleTimeoutSeconds"],
+                (turn_stdout, turn_stderr), state, stop_path=run_dir / STOP_FILE,
+            )
+            close_process_job(process)
+            proc_registry.remove(process)
+            process = None
+        turn_status, turn_text, turn_values, turn_error = classify_result(
+            worker["provider"], output_format, turn_stdout, turn_result_path,
+            exit_code, ended is not None, mode=worker["mode"],
+        )
+        if ended == "stalled":
+            turn_error = f"worker printed nothing for {worker['idleTimeoutSeconds']}s"
+        turn_metrics = extract_metrics(turn_values)
+        turn_after = checkout_snapshot(turn_root, ignore=[run_dir]) if turn_root and turn_before is not None else None
+        changed = changed_paths(turn_before, turn_after) if turn_before is not None and turn_after is not None else []
+        if turn_status == "succeeded" and turn_text:
+            return {
+                "status": "ok",
+                "reason": None,
+                "text": turn_text,
+                "sessionId": extract_session(turn_values),
+                "metrics": turn_metrics,
+                "changed": changed,
+            }
+        if prior_result is not None and turn_result_path is not None:
+            turn_result_path.write_bytes(prior_result)
+        return {
+            "status": "failed",
+            "reason": turn_error or "worker produced no final result",
+            "text": turn_text,
+            "sessionId": extract_session(turn_values),
+            "metrics": turn_metrics,
+            "changed": changed,
+        }
+    except Exception as exc:
+        if process is not None:
+            stop_process_tree(process)
+            proc_registry.remove(process)
+        if prior_result is not None and turn_result_path is not None:
+            turn_result_path.write_bytes(prior_result)
+        return {
+            "status": "failed",
+            "reason": str(exc),
+            "text": "",
+            "sessionId": None,
+            "metrics": turn_metrics,
+            "changed": changed,
+        }
+    finally:
+        tracker.charge(worker_id, turn_metrics)
+
+
 def run_worker(
     worker: Dict[str, Any],
     run_id: str,
@@ -5851,119 +5967,79 @@ def run_worker(
             else:
                 tracker.charge(worker_id, metrics)
                 charged_first = True
-                fin_refusal, fin_cost_cap = tracker.admit(worker_id, worker["provider"] == "claude")
-                if fin_refusal is not None:
-                    finalize_info = {"status": "skipped", "reason": f"finalize skipped: {fin_refusal}"}
+                saved_state = (status, kind, reset_hint, error)
+                first_result_path = worker_dir / "result-first.md"
+                had_result_file = result_path.is_file()
+                first_result_bytes = result_path.read_bytes() if had_result_file else None
+                first_result_path.write_text(
+                    result_text + ("\n" if result_text and not result_text.endswith("\n") else ""),
+                    encoding="utf-8",
+                )
+                if had_result_file:
+                    result_path.unlink()
+                try:
+                    fin_policy = load_policy(Path(state.value["policyPath"]))
+                except (OSError, PlanError):
+                    fin_policy = dict(DEFAULT_POLICY)
+                fin_turn = resume_session_turn(
+                    worker, session_id, FINALIZE_PROMPT, worker_dir, run_dir, cwd, "finalize",
+                    tracker, fin_policy,
+                    help_cache=help_cache, help_lock=help_lock, registry=registry, state=state,
+                )
+                if fin_turn["status"] == "skipped":
+                    if first_result_bytes is not None:
+                        result_path.write_bytes(first_result_bytes)
+                    if first_result_path.is_file():
+                        first_result_path.unlink()
+                    finalize_info = {"status": "skipped", "reason": f"finalize skipped: {fin_turn['reason']}"}
                 else:
-                    saved_state = (status, kind, reset_hint, error)
-                    first_result_path = worker_dir / "result-first.md"
-                    fin_changed: List[str] = []
-                    try:
-                        first_result_path.write_text(
-                            result_text + ("\n" if result_text and not result_text.endswith("\n") else ""),
+                    fin_metrics = fin_turn["metrics"]
+                    metrics = merge_worker_metrics(metrics, fin_metrics)
+                    fin_changed = fin_turn["changed"]
+                    if fin_turn["status"] == "ok" and fin_turn["text"]:
+                        result_text = fin_turn["text"]
+                        handoff = parse_handoff(result_text)
+                        if fin_turn["sessionId"]:
+                            session_id = fin_turn["sessionId"]
+                        fin_outcome_status = "succeeded"
+                    else:
+                        status, kind, reset_hint, error = saved_state
+                        result_path.write_text(
+                            first_result_path.read_text(encoding="utf-8", errors="replace"),
                             encoding="utf-8",
                         )
-                        if result_path.is_file():
-                            result_path.unlink()
-                        fin_root = checkout_root(cwd)
-                        fin_before = checkout_snapshot(fin_root, ignore=[run_dir]) if fin_root else None
-                        fin_worker = {**worker, "resume": session_id, "task": FINALIZE_PROMPT}
-                        fin_stdout = worker_dir / "finalize-stdout.log"
-                        fin_stderr = worker_dir / "finalize-stderr.log"
-                        (worker_dir / "finalize-prompt.txt").write_text(FINALIZE_PROMPT, encoding="utf-8")
-                        fin_timeout = worker["timeoutSeconds"]
-                        fin_remaining_wall = tracker.remaining_wall()
-                        if fin_remaining_wall is not None:
-                            fin_timeout = max(1, int(min(fin_timeout, fin_remaining_wall)))
-                        fin_args, fin_stdin_prompt, fin_output_format, fin_result_path = build_invocation(
-                            fin_worker, cwd, worker_dir, help_cache, help_lock, fin_timeout, fin_cost_cap
-                        )
-                        with fin_stdout.open("wb") as fin_out_file, fin_stderr.open("wb") as fin_err_file:
-                            fin_stdin_mode = subprocess.PIPE if fin_stdin_prompt else subprocess.DEVNULL
-                            fin_env = worker_environment(worker["provider"], worker.get("trust"))
-                            fin_proc = start_process(fin_args, cwd, fin_stdin_mode, fin_out_file, fin_err_file, fin_env)
-                            process = fin_proc
-                            registry.add(fin_proc)
-                            if fin_stdin_prompt and fin_proc.stdin is not None:
-                                feed_stdin(fin_proc.stdin, FINALIZE_PROMPT.encode("utf-8"))
-                            fin_exit_code, fin_ended = watch_process(
-                                fin_proc, worker_id, fin_timeout,
-                                None if worker["provider"] == "agy" else worker["idleTimeoutSeconds"],
-                                (fin_stdout, fin_stderr), state,
-                            )
-                            close_process_job(fin_proc)
-                            registry.remove(fin_proc)
-                            process = None
-                        fin_status, fin_text, fin_values, fin_error = classify_result(
-                            worker["provider"], fin_output_format, fin_stdout, fin_result_path,
-                            fin_exit_code, fin_ended is not None, mode=worker["mode"],
-                        )
-                        if fin_ended == "stalled":
-                            fin_error = f"worker printed nothing for {worker['idleTimeoutSeconds']}s"
-                        fin_metrics = extract_metrics(fin_values)
-                        metrics = merge_worker_metrics(metrics, fin_metrics)
-                        fin_after = checkout_snapshot(fin_root, ignore=[run_dir]) if fin_root and fin_before is not None else None
-                        fin_changed = changed_paths(fin_before, fin_after) if fin_before is not None and fin_after is not None else []
-                        if fin_status == "succeeded" and fin_text:
-                            result_text = fin_text
-                            result_path = fin_result_path
-                            handoff = parse_handoff(result_text)
-                            fin_session = extract_session(fin_values)
-                            if fin_session:
-                                session_id = fin_session
-                        else:
-                            fin_result_path.write_text(
-                                first_result_path.read_text(encoding="utf-8", errors="replace"),
-                                encoding="utf-8",
-                            )
-                        if fin_changed:
-                            if guard and guard_root is not None and guard_before is not None:
-                                guard_after = checkout_snapshot(guard_root, ignore=[run_dir])
-                                if guard_after is None:
-                                    scope_violations = [{"path": "*", "reason": "cannot snapshot the worktree after the run"}]
-                                else:
-                                    scope_violations = path_guard_violations(guard, guard_before, guard_after)
-                                if scope_violations and status == "succeeded":
-                                    status, kind, reset_hint = "failed", "scope_violation", None
-                                    error = "changed paths outside its scope: " + ", ".join(
-                                        f"{item['path']} ({item['reason']})" for item in scope_violations[:5])
-                            if prepare and status == "succeeded" and worker["isolate"]:
-                                early = checkout_snapshot(guard_root, ignore=[run_dir]) if guard_root else None
-                                if not guard or (early is not None and not path_guard_violations(guard, guard_before, early)):
-                                    outcome["prepare"] = run_prepare(worker["acceptance"], cwd, worker_dir)
-                            if worker.get("acceptance") and status == "succeeded":
-                                acceptance = run_acceptance(worker["acceptance"], cwd, worker_dir)
-                                if not acceptance["passed"]:
-                                    status, kind, reset_hint = "failed", "acceptance_failed", None
-                                    reason = acceptance["error"] or (
-                                        "timed out" if acceptance["timedOut"] else f"exited {acceptance['exitCode']}")
-                                    error = f"acceptance check {reason}"
-                                    if handoff.get("workerStatus") == "DONE":
-                                        error += " although the worker reported STATUS: DONE"
-                            diff_path, diff_error = capture_diff(cwd, worker_dir, worker["isolate"])
-                        finalize_info = {
-                            "status": fin_status,
-                            "changedFiles": fin_changed[:MAX_LISTED_PATHS],
-                            "resultFirstPath": str(first_result_path),
-                            "error": fin_error,
-                        }
-                    except Exception as fin_exc:
-                        if process is not None:
-                            stop_process_tree(process)
-                            registry.remove(process)
-                            process = None
-                        status, kind, reset_hint, error = saved_state
-                        if first_result_path.is_file():
-                            result_path.write_text(
-                                first_result_path.read_text(encoding="utf-8", errors="replace"),
-                                encoding="utf-8",
-                            )
-                        finalize_info = {
-                            "status": "error",
-                            "changedFiles": fin_changed[:MAX_LISTED_PATHS],
-                            "resultFirstPath": str(first_result_path) if first_result_path.is_file() else None,
-                            "error": str(fin_exc),
-                        }
+                        fin_outcome_status = "error"
+                    if fin_changed:
+                        if guard and guard_root is not None and guard_before is not None:
+                            guard_after = checkout_snapshot(guard_root, ignore=[run_dir])
+                            if guard_after is None:
+                                scope_violations = [{"path": "*", "reason": "cannot snapshot the worktree after the run"}]
+                            else:
+                                scope_violations = path_guard_violations(guard, guard_before, guard_after)
+                            if scope_violations and status == "succeeded":
+                                status, kind, reset_hint = "failed", "scope_violation", None
+                                error = "changed paths outside its scope: " + ", ".join(
+                                    f"{item['path']} ({item['reason']})" for item in scope_violations[:5])
+                        if prepare and status == "succeeded" and worker["isolate"]:
+                            early = checkout_snapshot(guard_root, ignore=[run_dir]) if guard_root else None
+                            if not guard or (early is not None and not path_guard_violations(guard, guard_before, early)):
+                                outcome["prepare"] = run_prepare(worker["acceptance"], cwd, worker_dir)
+                        if worker.get("acceptance") and status == "succeeded":
+                            acceptance = run_acceptance(worker["acceptance"], cwd, worker_dir)
+                            if not acceptance["passed"]:
+                                status, kind, reset_hint = "failed", "acceptance_failed", None
+                                reason = acceptance["error"] or (
+                                    "timed out" if acceptance["timedOut"] else f"exited {acceptance['exitCode']}")
+                                error = f"acceptance check {reason}"
+                                if handoff.get("workerStatus") == "DONE":
+                                    error += " although the worker reported STATUS: DONE"
+                        diff_path, diff_error = capture_diff(cwd, worker_dir, worker["isolate"])
+                    finalize_info = {
+                        "status": fin_outcome_status,
+                        "changedFiles": fin_changed[:MAX_LISTED_PATHS],
+                        "resultFirstPath": str(first_result_path),
+                        "error": fin_turn["reason"],
+                    }
         issue = environment_issue(error, tail_text(stderr_path, 40), result_text)
         if issue:
             outcome["environmentIssue"] = issue
@@ -5976,7 +6052,7 @@ def run_worker(
                     record_provider_limit(Path(state.value["policyPath"]), worker["provider"], needed, issue)
                 except (OSError, PlanError, KeyError):
                     pass
-        tracker.finish(worker_id, fin_metrics if charged_first else metrics)
+        tracker.finish(worker_id, {} if charged_first else metrics)
         return settle(
             status=status,
             exitCode=exit_code,

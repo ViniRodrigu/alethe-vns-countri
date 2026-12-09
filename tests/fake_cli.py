@@ -90,6 +90,20 @@ def main() -> int:
         Path(sys.argv[2]).write_text(json.dumps(sys.argv[3:]), encoding="utf-8")
         print("Outcome: recorded the arguments.")
         return 0
+    if mode == "resume-ok":
+        print(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "result": "STATUS: DONE\nSUMMARY: audited",
+                    "session_id": "sess-resume-1",
+                    "usage": {"input_tokens": 20, "output_tokens": 10},
+                }
+            )
+        )
+        return 0
     raise SystemExit(f"unknown mode {mode}")
 
 
