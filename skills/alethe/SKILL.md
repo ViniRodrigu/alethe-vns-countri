@@ -435,8 +435,9 @@ Do not put secrets in plans, tasks, arguments, or logs. Do not use bypass flags 
 explicitly requested that loss of isolation; custom workers require `allowUnsafe: true` for known
 unsafe flags and `trust.allowUnsafe: true` in the saved user policy. Read-only Kimi/custom
 workers are refused; use Codex, Claude or Agy, or `mode: write` with `isolate: true`. Worker `cwd`
-must stay in the invoking checkout (or directory outside git), unless the user allows
-`trust.cwdRoots`; task files stay inside the plan directory or orchestration folder.
+must stay in the invoking checkout or another worktree of its repository (or the directory
+outside git), unless the user allows `trust.cwdRoots` (`policy set --trust-cwd-root <dir>`);
+task files stay inside the plan directory or orchestration folder.
 The lead never writes `trust` itself; only the user does, or the lead after the user explicitly
 asks for that exact change.
 

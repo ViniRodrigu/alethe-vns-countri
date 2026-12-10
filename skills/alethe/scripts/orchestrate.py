@@ -47,7 +47,7 @@ MAX_ATTACHMENTS = 20
 MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024
 MAX_INLINE_ATTACHMENT_BYTES = 200 * 1024
 EXCLUDE_LOCK = threading.Lock()
-RAN_STATUSES = ("succeeded", "partial", "failed", "timed_out", "stopped")
+RAN_STATUSES = ("succeeded", "unverified", "partial", "failed", "timed_out", "stopped")
 ORCHESTRATION_FILE = "orchestration.json"
 JOURNAL_FILE = "journal.jsonl"
 CURRENT_FILE = "current.json"
@@ -240,6 +240,7 @@ ATOMIC_REPLACE_BACKOFF_SECONDS = 0.025
 DEFAULT_WAIT_SECONDS = 100
 MAX_WAIT_SECONDS = 540
 RUNNER_STDOUT_FILE = "runner.stdout.log"
+FIX_REQUEST_FILE = "fix-request.json"
 RUNNER_STDERR_FILE = "runner.stderr.log"
 UNSAFE_SEED_CHARACTERS = "*?[:"
 WINDOWS_CREATE_SUSPENDED = 0x00000004
@@ -257,6 +258,12 @@ SNAPSHOT_LIMIT = 5000
 MAX_LISTED_PATHS = 50
 NESTED_AGENT_FEATURES = ("multi_agent", "multi_agent_v2")
 CLAUDE_AGENT_TOOLS = "Agent,Workflow"
+CLAUDE_EDIT_TOOLS = "Edit,Write,MultiEdit,NotebookEdit"
+QUOTA_REFUSAL_EXIT = 3
+RUN_EXIT_HELP = (
+    "exit codes: 0 every worker succeeded; 1 a worker failed or was skipped; "
+    "2 the plan or command was refused; 3 refused for quota (quota.stopAt) and no worker ran"
+)
 WORKER_STATUSES = ("DONE", "DONE_WITH_CONCERNS", "BLOCKED", "NEEDS_CONTEXT", "DELEGATE")
 VERDICTS = ("PASS", "FAIL", "NOT_PROVEN")
 MARKS = ("used", "partial", "discarded")
@@ -392,6 +399,10 @@ AUDIT_CONFLICT_CHAR_LIMIT = 400
 
 class PlanError(ValueError):
     pass
+
+
+class QuotaRefusal(PlanError):
+    """Work refused because a provider is at or past quota.stopAt; exits QUOTA_REFUSAL_EXIT."""
 
 
 def now_iso() -> str:
@@ -2810,6 +2821,29 @@ def review_diff_task(worker: Dict[str, Any], cwd: Path, worker_dir: Path) -> str
             stat = stat[:max(0, len(stat) - excess)]
 
 
+def trust_remedy(directory: Path, alternative: str) -> str:
+    return (f"the user (not the lead, which must not run it by itself) can add it to policy.trust.cwdRoots with "
+            f'`orchestrate.py policy set --trust-cwd-root "{directory}"`, or {alternative}')
+
+
+def repository_worktrees(root: Path) -> List[Path]:
+    """Every worktree of the repository holding root; empty outside git."""
+    try:
+        listing = run_git(root, ["worktree", "list", "--porcelain"], timeout=30).decode("utf-8", errors="replace")
+    except PlanError:
+        return []
+    found: List[Path] = []
+    for block in listing.split("\n\n"):
+        lines = block.strip().splitlines()
+        # A bare entry is the git directory itself, and a prunable one no longer holds its checkout.
+        if not lines or not lines[0].startswith("worktree ") or any(
+            line == "bare" or line.split(" ", 1)[0] == "prunable" for line in lines[1:]
+        ):
+            continue
+        found.append(Path(lines[0][len("worktree "):]).resolve())
+    return found
+
+
 def validate_attachments(
     raw: Any,
     worker_id: str,
@@ -2834,7 +2868,8 @@ def validate_attachments(
         if allowed_roots is not None and not any(is_inside(path, root) for root in allowed_roots):
             raise PlanError(
                 f"worker {worker_id} attachment {path} is outside the allowed trust roots "
-                "(cwdRoots, plan directory, or orchestration folder)"
+                f"(cwdRoots, plan directory, or orchestration folder: {', '.join(str(root) for root in allowed_roots)}); "
+                + trust_remedy(path.parent, "move the file inside the checkout")
             )
         if not path.is_file():
             raise PlanError(f"worker {worker_id} attachment does not exist: {text}")
@@ -3010,6 +3045,7 @@ def validate_plan(
         *(Path(root).expanduser().resolve() for root in extra_cwd_roots),
     ]
     orchestration = orchestration or current_folder()
+    worktree_roots: Optional[List[Path]] = None  # listed once, only if a cwd needs it
     if not isinstance(raw, dict):
         raise PlanError("plan must be a JSON object")
     unknown = set(raw) - {
@@ -3121,8 +3157,14 @@ def validate_plan(
             cwd = (plan_path.parent / cwd).resolve()
         cwd = cwd.resolve()
         if not any(is_inside(cwd, root) for root in cwd_roots):
-            raise PlanError(f"worker {worker_id} cwd {cwd} is outside the lead checkout; "
-                            "the user must add an allowed directory to policy.trust.cwdRoots")
+            if worktree_roots is None:
+                worktree_roots = repository_worktrees(lead_root)
+            if not any(is_inside(cwd, root) for root in worktree_roots):
+                allowed = ", ".join(str(root) for root in dict.fromkeys([*cwd_roots, *worktree_roots]))
+                raise PlanError(
+                    f"worker {worker_id} cwd {cwd} is outside the allowed roots ({allowed}); "
+                    + trust_remedy(cwd, "move the worker inside the checkout")
+                )
         if not cwd.is_dir():
             raise PlanError(f"worker {worker_id} cwd is not a directory: {cwd}")
         timeout = item.get("timeoutSeconds", default_timeout)
@@ -4270,7 +4312,16 @@ def build_invocation(
 
     if provider == "claude":
         launch = launch_command(resolve_executable("claude"))
-        permission = "plan" if mode == "read-only" else "acceptEdits"
+        help_text = command_help(launch, help_cache, help_lock)
+        if not help_text.strip():
+            raise PlanError("cannot read Claude --help for safety flags; repair the CLI/help command before starting a worker")
+        # A read-only reviewer in plan mode answers with a plan; it reviews in default mode with the edit
+        # tools removed, and keeps plan mode only on a CLI that cannot remove them.
+        can_disallow = "--disallowedTools" in help_text
+        if mode != "read-only":
+            permission = "acceptEdits"
+        else:
+            permission = "default" if can_disallow else "plan"
         args = [
             *launch,
             "--print",
@@ -4280,9 +4331,6 @@ def build_invocation(
             "--permission-mode",
             permission,
         ]
-        help_text = command_help(launch, help_cache, help_lock)
-        if not help_text.strip():
-            raise PlanError("cannot read Claude --help for safety flags; repair the CLI/help command before starting a worker")
         claude_skills = worker.get("claudeSkills", False)
         if claude_skills and not all(flag in help_text for flag in ("--setting-sources", "--disallowedTools")):
             raise PlanError("Claude skills require a CLI that can restrict settings sources and disallow nested agents")
@@ -4292,8 +4340,9 @@ def build_invocation(
             args += ["--permission-prompts", "none"]
         if not claude_skills and "--disable-slash-commands" in help_text:
             args.append("--disable-slash-commands")
-        if "--disallowedTools" in help_text:
-            args += ["--disallowedTools", CLAUDE_AGENT_TOOLS]
+        if can_disallow:
+            blocked = [CLAUDE_AGENT_TOOLS, *([CLAUDE_EDIT_TOOLS] if mode == "read-only" else [])]
+            args += ["--disallowedTools", ",".join(blocked)]
         if not worker["mcp"] and "--strict-mcp-config" in help_text:
             args.append("--strict-mcp-config")
         if cost_cap is not None and "--max-budget-usd" in help_text:
@@ -6836,6 +6885,8 @@ def run_worker(
                     record_provider_limit(Path(state.value["policyPath"]), worker["provider"], needed, issue)
                 except (OSError, PlanError, KeyError):
                     pass
+        if worker.get("requireAcceptance") and status == "succeeded" and acceptance is None:
+            status, error = "unverified", "acceptance did not run"
         tracker.finish(worker_id, {} if charged_first else metrics)
         if unit_tracker is not None:
             unit_tracker.finish(worker_id, {} if charged_first else metrics)
@@ -8661,19 +8712,20 @@ def apply_quota_failover(
 def refuse_low_quota(workers: Sequence[Dict[str, Any]], policy_path: Path) -> None:
     refusal = quota_refusal(workers, policy_path)
     if refusal is not None:
-        raise PlanError(refusal)
+        raise QuotaRefusal(refusal)
 
 
 def detach_run(
     plan_path: Path, run_dir: Optional[Path], policy_path: Path, strategy: Optional[str], allow_low_quota: bool = False,
-    allow_strong: bool = False,
+    allow_strong: bool = False, raw_plan: Optional[Dict[str, Any]] = None,
+    reuse_worktrees: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
     orchestration = run_dir.parent if run_dir and (run_dir.parent / ORCHESTRATION_FILE).is_file() else None
     refresh_usage(policy_path)
-    plan = validate_plan(read_json(plan_path), plan_path.resolve(), load_policy(policy_path), strategy,
-                         policy_path, orchestration, allow_strong=allow_strong)
+    plan = validate_plan(read_json(plan_path) if raw_plan is None else raw_plan, plan_path.resolve(),
+                         load_policy(policy_path), strategy, policy_path, orchestration, allow_strong=allow_strong)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if not allow_low_quota:
         refuse_low_quota(plan["workers"], policy_path)
@@ -8691,6 +8743,10 @@ def detach_run(
         args.append("--allow-low-quota")
     if allow_strong:
         args.append("--allow-strong")
+    if raw_plan is not None:
+        request = target / FIX_REQUEST_FILE
+        atomic_write_json(request, {"plan": raw_plan, "reuseWorktrees": dict(reuse_worktrees or {})})
+        args += ["--_fix-request", str(request)]
     options: Dict[str, Any] = {"shell": False}
     if os.name == "nt":
         options["creationflags"] = (
@@ -8772,6 +8828,11 @@ def run_batch(
             else worker
             for worker in plan["workers"]
         ]
+    if plan.get("phase") == "fix":
+        plan["workers"] = [
+            {**worker, "requireAcceptance": True} if worker["mode"] == "write" else worker
+            for worker in plan["workers"]
+        ]
     if not (allow_low_quota or background):
         refuse_low_quota(plan["workers"], policy_path)
     started = dt.datetime.now(dt.timezone.utc)
@@ -8787,7 +8848,8 @@ def run_batch(
             raise PlanError(f"nested run_dir must be {expected_dir}, got {run_dir}")
     else:
         run_dir = (requested_run_dir or default_run_dir()).expanduser().resolve()
-    allowed = {RUNNER_STDOUT_FILE, RUNNER_STDERR_FILE, "state.json", "plan.json"} if background else set()
+    allowed = ({RUNNER_STDOUT_FILE, RUNNER_STDERR_FILE, FIX_REQUEST_FILE, "state.json", "plan.json"}
+               if background else set())
     if run_dir.exists() and any(path.name not in allowed for path in run_dir.iterdir()):
         raise PlanError(f"run directory is not empty: {run_dir}")
     outer = None
@@ -8902,7 +8964,7 @@ def run_batch(
             signal.signal(signum, previous)
 
     succeeded = sum(outcome["status"] == "succeeded" for outcome in outcomes)
-    partial_ok = sum(outcome["status"] in ("succeeded", "partial") for outcome in outcomes)
+    partial_ok = sum(outcome["status"] in ("succeeded", "unverified", "partial") for outcome in outcomes)
     status = "done" if succeeded == len(outcomes) else "partial" if partial_ok else "failed"
     if any(outcome["failureKind"] == "stopped" for outcome in outcomes):
         status = "stopped"
@@ -8929,6 +8991,10 @@ def run_batch(
                 ensure_ascii=False,
             )
         )
+    if all(outcome["status"] == "skipped" for outcome in outcomes) and any(
+        outcome["failureKind"] == "quota_low" for outcome in outcomes
+    ):
+        return QUOTA_REFUSAL_EXIT
     return 0 if status == "done" else 1
 
 
@@ -8962,19 +9028,75 @@ def next_fix_id(worker_id: str, runs: Sequence[Path], folder: Optional[Path]) ->
     return fix_id
 
 
+def newest_run_with(worker_id: str, runs: Sequence[Path]) -> Optional[Tuple[Path, Dict[str, Any]]]:
+    found = []
+    for run_dir in runs:
+        state = read_optional_json(run_dir / "state.json")
+        if isinstance(state, dict) and worker_id in (state.get("workers") or {}):
+            found.append((str(state.get("startedAt") or ""), str(run_dir), run_dir, state))
+    if not found:
+        return None
+    newest = max(found, key=lambda item: item[:2])
+    return newest[2], newest[3]
+
+
+def find_fix_run(worker_id: str, requested: Optional[Path]) -> Tuple[Path, Dict[str, Any]]:
+    """The run holding a worker: --run, else the current orchestration, then every orchestration."""
+    looked: List[str] = []
+
+    def places() -> Any:
+        if requested is not None:
+            looked.append(str(requested.expanduser().resolve()))
+            yield find_run_dirs([requested])
+            return
+        current = current_folder()
+        if current is not None:
+            looked.append(str(current))
+            yield wave_dirs(current)
+        home = orchestrations_home()
+        looked.append(str(home))
+        folders = [child for child in home.iterdir() if child.is_dir()] if home.is_dir() else []
+        yield [run_dir for child in folders for run_dir in wave_dirs(child)]
+        if current is None:
+            looked.append(f"the latest temporary run in {tempfile.gettempdir()}")
+            try:
+                latest = find_run_dirs([])
+            except PlanError:
+                latest = []
+            yield latest
+
+    for runs in places():
+        match = newest_run_with(worker_id, runs)
+        if match:
+            return match
+    raise PlanError(f"worker {worker_id!r} not found; looked in: {', '.join(looked)}")
+
+
+def inherited_acceptance(record: Mapping[str, Any], worktree: str) -> Optional[Dict[str, Any]]:
+    """A plan's acceptance block, rebuilt from a recorded acceptance result when that is all there is."""
+    value = record.get("acceptance")
+    if not isinstance(value, dict):
+        return None
+    command = value.get("command")
+    if not isinstance(command, list):
+        return copy.deepcopy(value)
+    if not command:
+        return None
+    rebuilt: Dict[str, Any] = {"command": command[0], "args": command[1:]}
+    if isinstance(value.get("cwd"), str):
+        try:
+            relative = Path(value["cwd"]).resolve().relative_to(Path(worktree).resolve()).as_posix()
+        except ValueError:
+            relative = "."
+        if relative != ".":
+            rebuilt["cwd"] = relative
+    return rebuilt
+
+
 def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
     notes = read_fix_notes(args.notes)
-    runs, folder = report_target([args.run] if args.run else [])
-    target_run_dir: Optional[Path] = None
-    state: Optional[Dict[str, Any]] = None
-    for candidate in reversed(runs):
-        loaded = read_optional_json(candidate / "state.json")
-        if isinstance(loaded, dict) and args.worker_id in (loaded.get("workers") or {}):
-            target_run_dir = candidate
-            state = loaded
-            break
-    if target_run_dir is None or state is None:
-        raise PlanError(f"worker {args.worker_id!r} not found in {folder or runs[-1]}")
+    target_run_dir, state = find_fix_run(args.worker_id, args.run)
+    orch = target_run_dir.parent if (target_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
 
     worker_dir = target_run_dir / "workers" / args.worker_id
     outcome = read_optional_json(worker_dir / "outcome.json")
@@ -8995,10 +9117,14 @@ def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
     )
     state_worker = state["workers"][args.worker_id]
     mode = orig_worker.get("mode") or planned_worker.get("mode")
+    # Only isolated writers get a worktree, which settles it when no plan records the unit any more.
+    unplanned_writer = mode is None and bool(outcome.get("worktree") or state_worker.get("worktree"))
+    if unplanned_writer:
+        mode = "write"
     if mode != "write":
         raise PlanError(f"worker {args.worker_id} is mode {mode or 'unknown'}; fix requires mode: write and isolate: true")
     isolate = planned_worker.get("isolate") if "isolate" in planned_worker else orig_worker.get("isolate", False)
-    if not isolate:
+    if not (isolate or unplanned_writer):
         raise PlanError(f"worker {args.worker_id} is not isolated; fix requires isolate: true")
     worktree_str = outcome.get("worktree") or state_worker.get("worktree")
     if not isinstance(worktree_str, str) or not worktree_str or not Path(worktree_str).is_dir():
@@ -9042,7 +9168,7 @@ def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
     if not cwd:
         raise PlanError(f"cannot find original cwd for worker {args.worker_id}")
 
-    fix_id = next_fix_id(args.worker_id, runs, folder)
+    fix_id = next_fix_id(args.worker_id, [target_run_dir], orch)
     worker_entry: Dict[str, Any] = {
         "id": fix_id,
         "provider": provider,
@@ -9068,6 +9194,18 @@ def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
         value = orig_worker.get(field) if field in orig_worker else planned_worker.get(field)
         if value is not None:
             worker_entry[field] = copy.deepcopy(value)
+    records = (orig_worker, planned_worker, state_worker, outcome)
+    for field in ("acceptance", "acceptanceRetries", "allowedPaths"):
+        for record in records:
+            value = inherited_acceptance(record, worktree_str) if field == "acceptance" else record.get(field)
+            if value is not None:
+                worker_entry[field] = copy.deepcopy(value)
+                break
+    if args.allow_path:
+        if "allowedPaths" in worker_entry:
+            worker_entry["allowedPaths"] = list(dict.fromkeys([*worker_entry["allowedPaths"], *args.allow_path]))
+        else:
+            print("note: this unit has no allowedPaths, so --allow-path has nothing to widen", file=sys.stderr)
     if provider == orig_provider and provider != "auto":
         if worker_entry.get("tier") in (None, "standard"):
             for field in ("model", "effort"):
@@ -9085,10 +9223,16 @@ def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
         "phase": "fix",
         "workers": [worker_entry],
     }
-    orch = target_run_dir.parent if (target_run_dir.parent / ORCHESTRATION_FILE).is_file() else None
-    requested_run_dir = next_wave_dir(orch, "fix") if orch is not None else None
+    requested_run_dir = next_wave_dir(orch, "fix") if orch is not None else default_run_dir().resolve()
     plan_ref = orig_plan_path if orig_plan_path and orig_plan_path.is_file() else (target_run_dir / "plan.json")
-    return run_batch(
+    if args.detach:
+        started = detach_run(plan_ref, requested_run_dir, policy_path, None,
+                             raw_plan=fix_plan, reuse_worktrees={fix_id: worktree_str})
+        started["wait"] = command_line(
+            [sys.executable, str(Path(__file__).resolve()), "wait", started["runDir"], "--brief"])
+        print(json.dumps(started))
+        return 0
+    code = run_batch(
         plan_ref,
         requested_run_dir,
         policy_path,
@@ -9097,6 +9241,11 @@ def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
         raw_plan=fix_plan,
         reuse_worktrees={fix_id: worktree_str},
     )
+    result = read_optional_json(requested_run_dir / "workers" / fix_id / "outcome.json")
+    if isinstance(result, dict) and result.get("status") == "unverified":
+        print(f"unverified: acceptance did not run for {fix_id}")
+        return 2
+    return code
 
 
 def flag_value(args: Sequence[str], flag: str) -> Optional[str]:
@@ -9138,6 +9287,9 @@ def plan_payload(
                 "modelNote": worker["modelNote"],
                 "mode": worker["mode"],
                 "isolate": worker["isolate"],
+                "acceptance": worker.get("acceptance"),
+                "acceptanceRetries": worker.get("acceptanceRetries"),
+                "allowedPaths": (worker.get("pathGuard") or {}).get("allowed"),
                 "seedPaths": worker["seedPaths"],
                 "worktreeSetup": [
                     {
@@ -9238,6 +9390,8 @@ def render_plan_view(preview: Dict[str, Any], usage: Dict[str, Any], master: Opt
             if reset is not None:
                 detail += " (resets " + reset.astimezone().strftime("%a %H:%M") + ")"
         lines.append(PASSIVE_PROVIDER_LABELS.get(provider, provider) + " " + detail)
+    if preview.get("quotaRefusal"):
+        lines += ["", f"**Run would be refused:** {cell(preview['quotaRefusal'])}"]
     if master is not None:
         lines += ["", f"**Master keeps:** {master}"]
     return "\n".join(lines) + "\n"
@@ -10274,6 +10428,8 @@ def render_status(report: Dict[str, Any]) -> str:
         items = []
         for item in follow["attention"]:
             why = item["error"] or "; ".join(item["reasons"]) or item["status"]
+            if item["status"] == "unverified":
+                why = f"unverified: {why}"
             items.append(f"{item['worker']} ({why[:90]})")
         lines.append("Needs attention: " + "; ".join(items))
     if follow["worktrees"]:
@@ -10487,6 +10643,16 @@ def update_policy(args: argparse.Namespace, policy_path: Path) -> Dict[str, Any]
         return policy
     if args.strategy:
         policy["defaultStrategy"] = normalized_strategy(args.strategy, "policy strategy")
+    if getattr(args, "trust_cwd_root", None):
+        if os.environ.get(WORKER_ENV_FLAG):
+            raise PlanError("this process is an orchestration worker, and workers cannot change trust")
+        roots = [Path(value).expanduser().resolve() for value in args.trust_cwd_root]
+        for root in roots:
+            if not root.is_dir():
+                raise PlanError(f"--trust-cwd-root is not a directory: {root}")
+        trust = dict(policy["trust"])
+        trust["cwdRoots"] = list(dict.fromkeys([*trust["cwdRoots"], *(str(root) for root in roots)]))
+        policy["trust"] = trust
     if args.backend:
         policy["backend"] = args.backend
     if args.provider_switch:
@@ -10631,11 +10797,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     plan_view_parser.add_argument("--strategy", choices=list(STRATEGIES))
     plan_view_parser.add_argument("--allow-strong", action="store_true", help="allow strong-tier execution at the user's request")
     plan_view_parser.add_argument("--master", help="work kept by the lead")
-    run_parser = subparsers.add_parser("run", help="run a batch plan")
+    run_parser = subparsers.add_parser("run", help="run a batch plan", epilog=RUN_EXIT_HELP)
     run_parser.add_argument("plan", type=Path)
     run_parser.add_argument("--run-dir", type=Path)
     run_parser.add_argument("--detach", action="store_true", help="start the run in the background")
     run_parser.add_argument("--_background", action="store_true", help=argparse.SUPPRESS)
+    run_parser.add_argument("--_fix-request", dest="fix_request", type=Path, help=argparse.SUPPRESS)
     run_parser.add_argument(
         "--in", dest="into", metavar="FOLDER", help="add the run as the next wave of an orchestration folder, or 'current'"
     )
@@ -10647,13 +10814,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     run_parser.add_argument("--brief", action="store_true", help="print a compact plain-text wave summary")
     fix_parser = subparsers.add_parser(
-        "fix", help="send review findings back to an isolated write worker, reusing its worktree"
+        "fix", help="send review findings back to an isolated write worker, reusing its worktree",
+        epilog=RUN_EXIT_HELP,
     )
     fix_parser.add_argument("worker_id", metavar="WORKER_ID")
     fix_parser.add_argument("--notes", required=True, help="review findings text or @path/to/file")
     fix_parser.add_argument("--run", type=Path, help="run directory or orchestration folder")
     fix_parser.add_argument("--provider", help="override provider (name or auto)")
     fix_parser.add_argument("--brief", action="store_true", help="print compact plain-text summary (default)")
+    fix_parser.add_argument("--detach", action="store_true", help="start the fix wave in the background")
+    fix_parser.add_argument("--allow-path", action="append", default=[], metavar="PATTERN",
+                            help="also allow this path for this fix only; repeatable")
     fix_parser.add_argument("--policy", type=Path)
     report_parser = subparsers.add_parser(
         "report", help="explain what runs did, why, and what they reported spending"
@@ -10737,6 +10908,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     policy_parser.add_argument("policy_action", choices=["show", "set", "reset"])
     policy_parser.add_argument("strategy", nargs="?", choices=list(STRATEGIES))
     policy_parser.add_argument("--file", type=Path)
+    policy_parser.add_argument("--trust-cwd-root", action="append", metavar="DIR",
+                               help="with set: let workers use DIR (appends to trust.cwdRoots); for the user to run")
     policy_parser.add_argument("--backend", choices=["auto", "skill", "mcp"])
     policy_parser.add_argument("--provider-switch", choices=["ask", "automatic", "never"])
     policy_parser.add_argument("--agent-guard", choices=list(AGENT_GUARD_MODES),
@@ -11046,8 +11219,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if args._background and sys.stdin.buffer.read(1) != b"1":
             raise PlanError("detached launcher exited before preparing the run")
+        request = read_json(args.fix_request) if args.fix_request else {}
         return run_batch(args.plan, run_dir, policy_path, args.strategy, args._background, args.allow_low_quota,
-                         allow_strong=args.allow_strong, brief=args.brief)
+                         allow_strong=args.allow_strong, brief=args.brief, raw_plan=request.get("plan"),
+                         reuse_worktrees=request.get("reuseWorktrees"))
+    except QuotaRefusal as error:
+        print(f"error: {error}", file=sys.stderr)
+        return QUOTA_REFUSAL_EXIT
     except PlanError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

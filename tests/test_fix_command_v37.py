@@ -40,7 +40,7 @@ print(json.dumps({
 
 class FixCommandTest(Base):
     def setUp(self):
-        super().setUp()
+        Base.setUp(self)
         env_patch = mock.patch.dict(os.environ, {}, clear=False)
         env_patch.start()
         self.addCleanup(env_patch.stop)

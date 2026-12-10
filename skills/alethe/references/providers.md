@@ -31,7 +31,7 @@ The equivalent new-session command shapes are:
 
 ```text
 codex --disable multi_agent exec --sandbox read-only|workspace-write --json --output-last-message <result> --cd <cwd> --config mcp_servers={} -
-claude --print --output-format stream-json --verbose --permission-mode plan|acceptEdits --disallowedTools Agent,Workflow --strict-mcp-config [--max-budget-usd <cap>]
+claude --print --output-format stream-json --verbose --permission-mode default|acceptEdits --disallowedTools Agent,Workflow[,Edit,Write,MultiEdit,NotebookEdit when read-only] --strict-mcp-config [--max-budget-usd <cap>]
 agy --output-format json --mode plan|accept-edits --print-timeout <seconds>s --add-dir <cwd> --print=<task>
 kimi --output-format stream-json --prompt=<task>
 ```

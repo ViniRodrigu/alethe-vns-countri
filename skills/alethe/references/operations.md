@@ -26,7 +26,7 @@ python scripts/orchestrate.py plan-view <plan.json> [--master TEXT]
 python scripts/orchestrate.py new "Rename the login helper" --playbook scout-then-build --why "..."
 python scripts/orchestrate.py run <plan.json> --in current --detach
 python scripts/orchestrate.py run <plan.json> --brief
-python scripts/orchestrate.py fix <worker-id> --notes <text | @file> [--run <folder>] [--provider <name|auto>] [--brief]
+python scripts/orchestrate.py fix <worker-id> --notes <text | @file> [--run <folder>] [--provider <name|auto>] [--allow-path <pattern>] [--detach] [--brief]
 python scripts/orchestrate.py wait --timeout 60 --brief
 python scripts/orchestrate.py wait --run-dir <folder> --timeout 60
 python scripts/orchestrate.py budget --max-calls 8 --max-reported-cost-usd 2
@@ -111,8 +111,8 @@ per-wave samples behind `dry-run`'s `quotaForecast`. Each provider/window has `u
 missing or stale readings as unknown and tell the user when they are stale; see
 [playbooks.md](playbooks.md) for routing rules and the forecast.
 
-`run` and `run --detach` exit with an error naming the provider, window, percent and reset time
-when a worker's provider is blocked, and a running wave skips its queued workers on a provider
+`run` and `run --detach` exit with code 3 and an error naming the provider, window, percent and reset time
+when a worker's provider is blocked (a run whose workers were all skipped for quota also exits 3), and a running wave skips its queued workers on a provider
 that crosses the line, with `failureKind: quota_low`. Ask the user, as the skill's "Watch the
 quota" section says, before passing `--allow-low-quota`.
 
@@ -582,16 +582,20 @@ When a reviewer or the lead finds problems in an isolated writer's diff, use `fi
 having the lead edit code or write a new plan JSON:
 
 ```text
-python scripts/orchestrate.py fix <worker-id> --notes <text | @file> [--run <folder>] [--provider <name|auto>] [--brief]
+python scripts/orchestrate.py fix <worker-id> --notes <text | @file> [--run <folder>] [--provider <name|auto>] [--allow-path <pattern>] [--detach] [--brief]
 ```
 
-It finds `<worker-id>` in `--run` (or the most recent run in the current orchestration that has
-it), verifies `mode: write` with `isolate: true` and an existing worktree, and runs a one-worker
+It finds `<worker-id>` in `--run` (or the newest run that has it in the current orchestration,
+then in any orchestration), verifies `mode: write` with `isolate: true` and an existing worktree, and runs a one-worker
 `-fix<N>` wave reusing that worktree with the same `allowedPaths`, `forbiddenPaths`,
 `acceptance` (and `prepare`), `tier`, `cwd`, `requires`, and `allowCommands`. By default it keeps
 the original provider (or routes via `auto` when `spareLead` is on and that provider is the
 lead's family) and prints the `--brief` summary. Pass `--notes @file` to read findings from a
-UTF-8 file.
+UTF-8 file. `--allow-path` (repeatable) widens the unit's `allowedPaths` for this fix only, and
+`--detach` starts the wave in the background and prints the run folder and the `wait` command.
+
+A write unit of a `fix`-phase wave that no `acceptance` check ran for ends as `unverified`, not
+`succeeded`; `fix` then exits 2.
 
 ## Failure and retry
 

@@ -16,8 +16,9 @@ this optional block; omitted fields keep these defaults:
 Only the user, or a lead explicitly asked for that exact change, may edit `trust`. Plans cannot
 grant trust. `trust.allowUnsafe: true` permits a plan's separate `allowUnsafe: true` exception for
 custom command bypass flags. `trust.cwdRoots` lists additional absolute directories workers may
-use; normally `cwd` must resolve within the checkout where `run` was invoked, or the invoking
-directory outside git. `taskFile` must resolve inside the plan directory or orchestration folder,
+use (the user adds one with `policy set --trust-cwd-root <dir>`); normally `cwd` must resolve
+within the checkout where `run` was invoked or another worktree of the same repository, or the
+invoking directory outside git. `taskFile` must resolve inside the plan directory or orchestration folder,
 including through symlinks. Copy an external brief there rather than granting it through a plan.
 
 Worker environments remove names ending in `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD` or
@@ -130,7 +131,7 @@ of a shell tool with a short timeout; wait for the background processes to finis
 
 ```text
 codex --disable multi_agent exec --sandbox read-only|workspace-write --json --output-last-message result.md --cd <cwd> --model <m> --config model_reasoning_effort=<e> --config mcp_servers={} -  < task.md
-claude --print --output-format stream-json --verbose --permission-mode plan|acceptEdits --disallowedTools Agent,Workflow --strict-mcp-config --model <m> --effort <e>  < task.md
+claude --print --output-format stream-json --verbose --permission-mode default|acceptEdits --disallowedTools Agent,Workflow[,Edit,Write,MultiEdit,NotebookEdit when read-only] --strict-mcp-config --model <m> --effort <e>  < task.md
 agy --output-format json --mode plan|accept-edits --print-timeout <s>s --add-dir <cwd> --model <m> "--print=<task>"
 kimi --output-format stream-json --model <m> "--prompt=<task>"
 ```

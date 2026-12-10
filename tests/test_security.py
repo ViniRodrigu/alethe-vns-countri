@@ -152,7 +152,9 @@ class SecurityTest(unittest.TestCase):
     def test_claude_uses_user_settings_and_safety_flags(self):
         with self.fake_cli():
             args = self.invocation(self.worker(), cap=0.5)
-        for flag, value in (("--setting-sources", "user"), ("--disallowedTools", "Agent,Workflow"),
+        for flag, value in (("--setting-sources", "user"),
+                            ("--disallowedTools", "Agent,Workflow,Edit,Write,MultiEdit,NotebookEdit"),
+                            ("--permission-mode", "default"),
                             ("--max-budget-usd", "0.50"), ("--permission-prompts", "none")):
             self.assertEqual(args[args.index(flag) + 1], value)
         self.assertIn("--strict-mcp-config", args)
@@ -163,7 +165,8 @@ class SecurityTest(unittest.TestCase):
             args = self.invocation(self.worker(claudeSkills=True))
         self.assertNotIn("--disable-slash-commands", args)
         self.assertEqual(args[args.index("--setting-sources") + 1], "user")
-        self.assertEqual(args[args.index("--disallowedTools") + 1], "Agent,Workflow")
+        self.assertEqual(args[args.index("--disallowedTools") + 1],
+                         "Agent,Workflow,Edit,Write,MultiEdit,NotebookEdit")
         self.assertIn("--strict-mcp-config", args)
 
     def test_claude_skills_require_an_explicit_claude_provider_and_a_boolean(self):
