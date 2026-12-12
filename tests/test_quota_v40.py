@@ -59,14 +59,26 @@ class QuotaV40Test(unittest.TestCase):
         self.assertEqual(json.loads(out)["providers"]["codex"]["windows"]["5h"]["usedPercent"], 31)
 
     def test_probe_uses_minimal_read_only_worker(self):
+        playbooks = runner.parse_playbooks_yaml(runner.bundled_playbooks_path().read_text(encoding="utf-8"))
+        playbooks["profile"] = "savings"
+        playbooks["tiers"]["cheap"]["codex"] = {"model": "base-cheap", "effort": "low"}
+        playbooks["profiles"]["savings"]["tiers"]["cheap"] = {
+            "codex": {"model": "account-cheap", "effort": "medium"}}
         reading = self.reading()
         reading["observedAt"] = (self.now + dt.timedelta(seconds=1)).isoformat()
-        with mock.patch.object(runner, "build_invocation", return_value=(["mock-codex"], True, "jsonl", self.root / "result")) as build, \
-             mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(stdout=b"", returncode=0)), \
-             mock.patch.object(runner, "codex_quota", return_value=reading):
-            self.assertEqual(runner.probe_codex_quota(self.policy), reading)
-        worker = build.call_args.args[0]
-        self.assertEqual((worker["model"], worker["mode"], worker["mcp"]), ("gpt-5.1-codex-mini", "read-only", False))
+        for override in (None, {"model": "policy-cheap", "effort": "low"}):
+            with self.subTest(override=override):
+                policy = {**runner.DEFAULT_POLICY, "modelTiers": {"cheap": {"codex": override}} if override else {}}
+                self.policy.write_text(json.dumps(policy), encoding="utf-8")
+                with mock.patch.object(runner, "loaded_playbooks", return_value=("", playbooks)), \
+                     mock.patch.object(runner, "build_invocation", return_value=(["mock-codex"], True, "jsonl", self.root / "result")) as build, \
+                     mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(stdout=b"", returncode=0)), \
+                     mock.patch.object(runner, "codex_quota", return_value=reading):
+                    self.assertEqual(runner.probe_codex_quota(self.policy), reading)
+                worker = build.call_args.args[0]
+                expected = override or {"model": "account-cheap", "effort": "medium"}
+                self.assertEqual((worker["model"], worker["effort"]), (expected["model"], expected["effort"]))
+                self.assertEqual((worker["tier"], worker["mode"], worker["mcp"]), ("cheap", "read-only", False))
 
     def test_probe_does_not_relabel_an_old_reading_as_fresh(self):
         with mock.patch.object(runner, "build_invocation", return_value=(["mock"], True, "jsonl", self.root / "result")), \
@@ -88,10 +100,38 @@ class QuotaV40Test(unittest.TestCase):
             runner.refresh_wave_codex(self.raw, self.policy)
             probe.assert_not_called()
 
-    def test_no_fresh_reading_blocks_wave(self):
+    def test_no_fresh_reading_warns_and_preserves_stop_line(self):
+        for force in (False, True):
+            for used in (20, 99):
+                with self.subTest(force=force, used=used):
+                    runner.save_usage(self.policy, self.reading(used, age=30))
+                    before = runner.usage_payload(self.policy, refresh=False)["providers"]["codex"]
+                    err = io.StringIO()
+                    with mock.patch.dict(os.environ, {"ALETHE_NO_REFRESH": "0"}), \
+                         mock.patch.object(runner, "probe_codex_quota", return_value=None) as probe, \
+                         contextlib.redirect_stderr(err):
+                        runner.refresh_wave_codex(self.raw, self.policy, force=force)
+                    probe.assert_called_once()
+                    self.assertEqual(err.getvalue().count("warning:"), 1)
+                    self.assertIn("previous quota reading", err.getvalue())
+                    self.assertEqual(runner.usage_payload(self.policy, refresh=False)["providers"]["codex"], before)
+                    self.assertEqual(runner.quota_refusal(self.raw["workers"], self.policy) is not None, used == 99)
+
+    def test_probe_error_warns_in_wave(self):
+        err = io.StringIO()
+        with mock.patch.object(runner, "probe_codex_quota", side_effect=runner.PlanError("probe timed out")), \
+             contextlib.redirect_stderr(err):
+            runner.refresh_wave_codex(self.raw, self.policy, force=True)
+        self.assertEqual(err.getvalue().count("warning:"), 1)
+        self.assertIn("probe timed out", err.getvalue())
+
+    def test_usage_explicit_refresh_reports_missing_fresh_reading(self):
         with mock.patch.object(runner, "probe_codex_quota", return_value=None):
-            with self.assertRaises(runner.PlanError):
-                runner.refresh_wave_codex(self.raw, self.policy, force=True)
+            code, out, err = self.call("usage", "--refresh-codex", "--policy", self.policy)
+        self.assertEqual(code, 0)
+        self.assertIn("Codex printed no fresh rate-limit information", err)
+        self.assertEqual(err.count("warning:"), 1)
+        self.assertIn("codex", json.loads(out)["providers"])
 
     def test_partial_token_counts_survive_missing_completion(self):
         values = [{"type": "event_msg", "payload": {"type": "token_count", "info": {
@@ -182,11 +222,17 @@ class QuotaV40Test(unittest.TestCase):
             result = worker_dir / "result.md"
             return [sys.executable, str(fake), "codex", str(result)], True, "jsonl", result
         target = self.root / "wave"
-        with mock.patch.dict(os.environ, {runner.WORKER_ENV_FLAG: ""}), \
+        runner.save_usage(self.policy, self.reading(age=30))
+        with mock.patch.dict(os.environ, {runner.WORKER_ENV_FLAG: "", "ALETHE_NO_REFRESH": "0"}), \
+             mock.patch.object(runner, "refresh_usage", return_value={}), \
+             mock.patch.object(runner, "codex_quota", return_value=None), \
+             mock.patch.object(runner, "probe_codex_quota", return_value=None) as probe, \
              mock.patch.object(runner, "build_invocation", side_effect=invocation):
             code, out, err = self.call("run", self.plan_path, "--policy", self.policy,
                                       "--run-dir", target, "--allow-provider", "codex")
         self.assertEqual(code, 0, err)
+        probe.assert_called_once()
+        self.assertEqual(err.count("continuing with the previous quota reading"), 1)
         self.assertEqual(json.loads(out)["workers"][0]["status"], "succeeded")
         self.assertEqual(runner.read_json(target / "plan.json")["allowConserved"], ["codex"])
         self.assertEqual(runner.read_journal(target)[0]["allowConserved"], ["codex"])

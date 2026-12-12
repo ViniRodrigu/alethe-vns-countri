@@ -1687,15 +1687,17 @@ def probe_claude_quota(policy_path: Path) -> Optional[Dict[str, Any]]:
 
 
 def probe_codex_quota(policy_path: Path) -> Optional[Dict[str, Any]]:
-    worker = {"provider": "codex", "mode": "read-only", "model": "gpt-5.1-codex-mini",
-              "effort": "low", "resume": None, "mcp": False}
+    policy = load_policy(policy_path)
+    worker = resolve_model_tier(
+        {"provider": "codex", "mode": "read-only", "tier": "cheap", "model": None,
+         "effort": None, "resume": None, "mcp": False}, policy, playbook_settings(policy_path), policy_path)
     started = dt.datetime.now(dt.timezone.utc)
     with tempfile.TemporaryDirectory(prefix="alethe-usage-") as folder:
         cwd = Path(folder)
         args, _, _, _ = build_invocation(worker, cwd, cwd, {}, threading.Lock(), CLAUDE_PROBE_SECONDS)
         try:
             completed = subprocess.run(args, input=CLAUDE_PROBE_PROMPT.encode("utf-8"), cwd=cwd,
-                env=worker_environment("codex", load_policy(policy_path)["trust"]),
+                env=worker_environment("codex", policy["trust"]),
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=CLAUDE_PROBE_SECONDS)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise PlanError(f"could not refresh Codex quota: {error}") from error
@@ -1717,8 +1719,13 @@ def refresh_wave_codex(plan: Dict[str, Any], policy_path: Path, force: bool = Fa
         return
     readings = usage_payload(policy_path)["providers"]
     if force or "codex" in quota.stale_providers(readings, ["codex"], max_age_min=10):
-        if probe_codex_quota(policy_path) is None:
-            raise PlanError("Codex printed no fresh rate-limit information; refresh quota before starting this wave")
+        try:
+            if probe_codex_quota(policy_path) is not None:
+                return
+            reason = "Codex printed no fresh rate-limit information"
+        except PlanError as error:
+            reason = str(error)
+        print(f"warning: {reason}; continuing with the previous quota reading (stopAt still applies)", file=sys.stderr)
 
 
 def parse_agy_models(text: str) -> List[Dict[str, str]]:
