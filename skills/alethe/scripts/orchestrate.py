@@ -3995,12 +3995,16 @@ def _unlink_if_linked(path: Path) -> None:
 
 
 def _copy_attachments_to_dir(attachments: Sequence[str], root: Path, dest_dir: Path) -> List[Path]:
+    # A link at the leaf can be replaced only after all its ancestors are safe.
+    safe_destination(root, dest_dir.parent)
     _unlink_if_linked(dest_dir)
+    safe_destination(root, dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     copied: List[Path] = []
     for raw_path in attachments:
         src = Path(raw_path)
         target = dest_dir / src.name
+        safe_destination(root, target.parent)
         _unlink_if_linked(target)
         safe_target = safe_destination(root, target)
         if safe_target.exists():
@@ -6000,6 +6004,8 @@ def run_worker_with_failover(
     while True:
         outcome = run_worker(worker, run_id if not attempt else f"{run_id}-r{attempt}", run_dir, state,
                              help_cache, help_lock, registry, tracker, checkouts)
+        if outcome.get("baseCommit"):
+            worker = {**worker, "baseCommit": outcome["baseCommit"]}
         if stop_requested(run_dir, state):
             break
         if worker.get("freeProposal") and outcome.get("failureKind") in {
@@ -6659,7 +6665,10 @@ def run_worker(
                               "commit", "--allow-empty", "-qm", "alethe: worktree setup baseline"])
         if outcome["worktree"]:
             previous = read_optional_json(worker_dir / "outcome.json") or {}
-            outcome["baseCommit"] = previous.get("baseCommit") or run_git(cwd, ["rev-parse", "HEAD"]).decode().strip()
+            outcome["baseCommit"] = worker.get("baseCommit") or previous.get("baseCommit") or run_git(cwd, ["rev-parse", "HEAD"]).decode().strip()
+            for field in ("integrationBase", "integrationParent", "pathGuard"):
+                if worker.get(field) is not None:
+                    outcome[field] = copy.deepcopy(worker[field])
         if worker.get("attachments") or worker.get("attach"):
             worker = {**worker, "task": apply_worker_attachments(worker, cwd, worker_dir)}
             prompt_path.write_text(worker["task"], encoding="utf-8")
@@ -6693,6 +6702,7 @@ def run_worker(
                 "cwd": str(cwd),
                 "worktree": outcome["worktree"],
                 "baseCommit": outcome.get("baseCommit"),
+                "pathGuard": worker.get("pathGuard"),
                 "costCapUsd": applied_cost_cap,
             },
         )
@@ -8936,7 +8946,7 @@ def refuse_low_quota(workers: Sequence[Dict[str, Any]], policy_path: Path) -> No
 def detach_run(
     plan_path: Path, run_dir: Optional[Path], policy_path: Path, strategy: Optional[str], allow_low_quota: bool = False,
     allow_strong: bool = False, raw_plan: Optional[Dict[str, Any]] = None,
-    reuse_worktrees: Optional[Mapping[str, str]] = None,
+    reuse_worktrees: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     if os.environ.get(WORKER_ENV_FLAG):
         raise PlanError("this process is an orchestration worker, and workers cannot start orchestrations")
@@ -9023,7 +9033,7 @@ def run_batch(
     allow_strong: bool = False,
     brief: bool = False,
     raw_plan: Optional[Dict[str, Any]] = None,
-    reuse_worktrees: Optional[Mapping[str, str]] = None,
+    reuse_worktrees: Optional[Mapping[str, Any]] = None,
     nested: Optional[NestedRun] = None,
 ) -> int:
     if os.environ.get(WORKER_ENV_FLAG):
@@ -9043,7 +9053,8 @@ def run_batch(
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if reuse_worktrees:
         plan["workers"] = [
-            {**worker, "reuseWorktree": reuse_worktrees[worker["id"]]}
+            {**worker, **(reuse_worktrees[worker["id"]] if isinstance(reuse_worktrees[worker["id"]], dict)
+                         else {"reuseWorktree": reuse_worktrees[worker["id"]]})}
             if worker["id"] in reuse_worktrees
             else worker
             for worker in plan["workers"]
@@ -9296,6 +9307,17 @@ def find_fix_run(worker_id: str, requested: Optional[Path]) -> Tuple[Path, Dict[
     raise PlanError(f"worker {worker_id!r} not found; looked in: {', '.join(looked)}")
 
 
+def integration_tree(worktree: Path) -> str:
+    """Record the pre-fix tree, including untracked files, without changing its index."""
+    with tempfile.TemporaryDirectory(prefix="alethe-fix-tree-") as scratch:
+        index = Path(scratch) / "index"
+        for options in (["read-tree", "HEAD"], ["add", "-A", "--", "."], ["write-tree"]):
+            result = internal_git(worktree, options, None, GIT_TIMEOUT_SECONDS, index_file=index)
+            if result.returncode:
+                raise PlanError(result.stderr.decode("utf-8", errors="replace").strip())
+        return result.stdout.decode().strip()
+
+
 def integrate_worker_command(args: argparse.Namespace) -> int:
     run_dir, state = find_fix_run(args.worker_id, args.run)
     worker_dir = run_dir / "workers" / args.worker_id
@@ -9313,17 +9335,34 @@ def integrate_worker_command(args: argparse.Namespace) -> int:
     if source_common != target_common:
         raise PlanError("worker worktree and invoking checkout must belong to the same repository")
     base = outcome.get("baseCommit") or recorded.get("baseCommit") or "HEAD"
+    parent = outcome.get("integrationParent") or recorded.get("integrationParent")
+    if isinstance(parent, dict) and outcome.get("integrationBase"):
+        mark = read_optional_json(Path(parent["runDir"]) / "workers" / parent["workerId"] / "mark.json") or {}
+        if mark.get("mark") == "used":
+            base = outcome["integrationBase"]
     plan = read_optional_json(run_dir / "plan.json") or {}
     planned = next((entry for entry in plan.get("workers", []) if entry.get("id") == args.worker_id), {})
-    allowed = planned.get("allowedPaths", recorded.get("allowedPaths"))
-    if allowed is None and isinstance(state.get("planPath"), str):
+    guard = outcome.get("pathGuard") or planned.get("pathGuard") or recorded.get("pathGuard")
+    scope = {key: value for key, value in {**recorded, **planned}.items() if value is not None}
+    if guard is None and "allowedPaths" not in scope and "forbiddenPaths" not in scope and isinstance(state.get("planPath"), str):
         original = read_optional_json(Path(state["planPath"])) or {}
         entry = next((entry for entry in original.get("workers", []) if entry.get("id") == args.worker_id), {})
-        allowed = entry.get("allowedPaths")
+        scope = entry
+    if guard is None:
+        guard = validate_path_guard(scope, args.worker_id, "write", True)
+    allowed = guard.get("allowed") if guard else None
+    frozen_paths = set()
+    if guard and guard.get("frozen"):
+        frozen_base = outcome.get("baseCommit") or recorded.get("baseCommit") or base
+        frozen_paths = {path.decode("utf-8", errors="surrogateescape") for path in
+                        run_git(worktree, ["ls-tree", "-r", "--name-only", "-z", frozen_base]).split(b"\0") if path}
     tracked = run_git(worktree, ["diff", "--name-only", "--no-renames", "-z", base, "--"])
     untracked = run_git(worktree, ["ls-files", "--others", "--exclude-standard", "-z"])
     paths = sorted({path.decode("utf-8", errors="surrogateescape") for path in (tracked + untracked).split(b"\0") if path})
     paths = [path for path in paths if not is_attachment_path(path)
+             and not JUNK_NAME.search(path)
+             and not (guard and matches_any(path, guard.get("forbidden", [])))
+             and not (guard and path in frozen_paths and matches_any(path, guard.get("frozen", [])))
              and (allowed is None or matches_any(path, allowed))]
     # A private index captures untracked files without staging anything in the worker checkout.
     with tempfile.TemporaryDirectory(prefix="alethe-integrate-") as scratch:
@@ -9495,7 +9534,7 @@ def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
         if value is not None:
             worker_entry[field] = copy.deepcopy(value)
     records = (orig_worker, planned_worker, state_worker, outcome)
-    for field in ("acceptance", "acceptanceRetries", "allowedPaths"):
+    for field in ("acceptance", "acceptanceRetries", "allowedPaths", "forbiddenPaths"):
         for record in records:
             value = inherited_acceptance(record, worktree_str) if field == "acceptance" else record.get(field)
             if value is not None:
@@ -9525,9 +9564,20 @@ def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
     }
     requested_run_dir = next_wave_dir(orch, "fix") if orch is not None else default_run_dir().resolve()
     plan_ref = orig_plan_path if orig_plan_path and orig_plan_path.is_file() else (target_run_dir / "plan.json")
+    reuse = {"reuseWorktree": worktree_str,
+             "baseCommit": outcome.get("baseCommit") or state_worker.get("baseCommit")
+                           or run_git(Path(worktree_str), ["rev-parse", "HEAD"]).decode().strip(),
+             "integrationBase": integration_tree(Path(worktree_str)),
+             "integrationParent": {"runDir": str(target_run_dir), "workerId": args.worker_id}}
+    guard = next((record["pathGuard"] for record in (outcome, state_worker, planned_worker)
+                  if isinstance(record.get("pathGuard"), dict)), None)
+    if guard is not None:
+        reuse["pathGuard"] = copy.deepcopy(guard)
+        if "allowedPaths" in worker_entry:
+            reuse["pathGuard"]["allowed"] = copy.deepcopy(worker_entry["allowedPaths"])
     if args.detach:
         started = detach_run(plan_ref, requested_run_dir, policy_path, None,
-                             raw_plan=fix_plan, reuse_worktrees={fix_id: worktree_str})
+                             raw_plan=fix_plan, reuse_worktrees={fix_id: reuse})
         started["wait"] = command_line(
             [sys.executable, str(Path(__file__).resolve()), "wait", started["runDir"], "--brief"])
         print(json.dumps(started))
@@ -9539,7 +9589,7 @@ def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
         None,
         brief=True,
         raw_plan=fix_plan,
-        reuse_worktrees={fix_id: worktree_str},
+        reuse_worktrees={fix_id: reuse},
     )
     result = read_optional_json(requested_run_dir / "workers" / fix_id / "outcome.json")
     if isinstance(result, dict) and result.get("status") == "unverified":
@@ -9590,6 +9640,8 @@ def plan_payload(
                 "acceptance": worker.get("acceptance"),
                 "acceptanceRetries": worker.get("acceptanceRetries"),
                 "allowedPaths": (worker.get("pathGuard") or {}).get("allowed"),
+                "forbiddenPaths": (worker.get("pathGuard") or {}).get("forbidden"),
+                "pathGuard": worker.get("pathGuard"),
                 "seedPaths": worker["seedPaths"],
                 "worktreeSetup": [
                     {
@@ -11533,7 +11585,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
             refresh_usage(policy_path)
             raw = read_json(args.plan)
-            raw["allowConserved"] = list(dict.fromkeys([*raw.get("allowConserved", []), *args.allow_provider]))
+            raw["allowConserved"] = list(dict.fromkeys([*validate_provider_list(
+                raw.get("allowConserved", []), "plan.allowConserved", allow_empty=True), *args.allow_provider]))
             if args.refresh_codex:
                 refresh_wave_codex(raw, policy_path, force=True)
             plan = validate_plan(
@@ -11589,7 +11642,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         file=sys.stderr,
                     )
         wave_raw = read_json(args.plan)
-        wave_raw["allowConserved"] = list(dict.fromkeys([*wave_raw.get("allowConserved", []), *args.allow_provider]))
+        wave_raw["allowConserved"] = list(dict.fromkeys([*validate_provider_list(
+            wave_raw.get("allowConserved", []), "plan.allowConserved", allow_empty=True), *args.allow_provider]))
         if args.refresh_codex:
             refresh_wave_codex(wave_raw, policy_path, force=True)
         if args.detach:
