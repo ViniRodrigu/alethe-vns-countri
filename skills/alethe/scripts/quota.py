@@ -11,6 +11,11 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 MAIN_WINDOWS: Tuple[str, ...] = ("5h", "week", "month")
 
 
+def weighted_tokens(usage: Mapping[str, Any], cache_weight: float = 0.1) -> float:
+    """Quota projection units, including discounted cached input."""
+    return sum(usage.get(key, 0) for key in ("inputTokens", "cacheWriteTokens", "outputTokens")) + usage.get("cacheReadTokens", 0) * cache_weight
+
+
 def headroom(reading: Optional[dict], threshold: float) -> Optional[float]:
     """Return room below the threshold in the most-used main window."""
     if not reading or reading.get("missing") or reading.get("stale"):

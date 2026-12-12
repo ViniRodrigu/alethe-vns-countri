@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import copy
 import datetime as dt
 import functools
 import hashlib
+import html
 import json
 import math
 import os
@@ -43,6 +45,7 @@ NOTE_LIMITS = {"title": 120, "why": 500, "workerWhy": 300, "note": 300}
 WORKTREE_EXCLUDE = "/.alethe/worktrees/"
 ATTACHMENTS_DIR = ".alethe-attachments"
 ATTACHMENTS_EXCLUDE = "/.alethe-attachments/"
+ATTACH_DIR = ".alethe/attach"
 MAX_ATTACHMENTS = 20
 MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024
 MAX_INLINE_ATTACHMENT_BYTES = 200 * 1024
@@ -290,6 +293,7 @@ FAILURE_HINTS = {
     "invalid_output": "its output did not parse; check stderr.log and the CLI version",
     "model_unavailable": "the provider rejected that model; refresh the model list or move the unit to another provider",
     "acceptance_failed": "the acceptance check failed; retry once with acceptance.tail pasted into the brief, then move the unit to a stronger provider",
+    "red_only": "the worker stopped at TDD red; implement production code so the new tests pass without weakening them",
     "scope_violation": "it changed files outside allowedPaths, a forbidden path or a junk name; discard the worktree and narrow the brief",
     "environment": "a tool it needs is missing or blocked where it runs; fix the environment or route only this unit elsewhere, and keep the other units on alethe instead of moving everything to the lead",
     "read_only_violation": "the checkout changed while read-only; evidence was saved and only isolated worktree changes were reverted",
@@ -373,6 +377,7 @@ FORMATTER_SCOPE_NOTE = (
     "Run formatters and linters only on the files you changed "
     "(for example with the tool's dirty/changed-files option), never on the whole repository."
 )
+TEST_BUDGET_NOTE = "Run only the tests affected by your change, at most twice; the runner runs the full acceptance."
 DELEGATE_BRIEF = """
 ## Delegate sub-master instructions
 
@@ -1606,7 +1611,11 @@ def write_report_page(report: Dict[str, Any], target: Path) -> Path:
         raise PlanError(f"the report template at {REPORT_TEMPLATE} has no {REPORT_SLOT.strip()} slot")
     data = json.dumps(report, ensure_ascii=False).replace("</", "<\\/")
     path = target.expanduser().resolve()
-    atomic_write_text(path, page.replace(REPORT_SLOT, "\n" + data + "\n", 1))
+    page = page.replace(REPORT_SLOT, "\n" + data + "\n", 1)
+    chain_text = "\n".join(fix_chain_lines(report))
+    if chain_text:
+        page = page.replace("</body>", "<section><h2>Fix chains</h2><pre>" + html.escape(chain_text) + "</pre></section></body>")
+    atomic_write_text(path, page)
     return path
 
 
@@ -1675,6 +1684,41 @@ def probe_claude_quota(policy_path: Path) -> Optional[Dict[str, Any]]:
     quota = claude_quota(json_values(completed.stdout.decode("utf-8", errors="replace"), "jsonl"), now_iso())
     save_usage(policy_path, quota)
     return quota
+
+
+def probe_codex_quota(policy_path: Path) -> Optional[Dict[str, Any]]:
+    worker = {"provider": "codex", "mode": "read-only", "model": "gpt-5.1-codex-mini",
+              "effort": "low", "resume": None, "mcp": False}
+    started = dt.datetime.now(dt.timezone.utc)
+    with tempfile.TemporaryDirectory(prefix="alethe-usage-") as folder:
+        cwd = Path(folder)
+        args, _, _, _ = build_invocation(worker, cwd, cwd, {}, threading.Lock(), CLAUDE_PROBE_SECONDS)
+        try:
+            completed = subprocess.run(args, input=CLAUDE_PROBE_PROMPT.encode("utf-8"), cwd=cwd,
+                env=worker_environment("codex", load_policy(policy_path)["trust"]),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=CLAUDE_PROBE_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise PlanError(f"could not refresh Codex quota: {error}") from error
+        values = json_values(completed.stdout.decode("utf-8", errors="replace"), "jsonl")
+        # exec JSON may omit rate limits; the matching local session records them.
+        path = cwd / "probe.jsonl"
+        path.write_text(completed.stdout.decode("utf-8", errors="replace"), encoding="utf-8")
+        reading = codex_quota(path=path) or codex_quota(thread_id=extract_session(values))
+    if reading and timestamp(reading["observedAt"]) >= started:
+        save_usage(policy_path, reading)
+        return reading
+    return None
+
+
+def refresh_wave_codex(plan: Dict[str, Any], policy_path: Path, force: bool = False) -> None:
+    if not force and os.environ.get("ALETHE_NO_REFRESH") == "1":
+        return
+    if not force and not any(worker["provider"] == "codex" for worker in plan["workers"]):
+        return
+    readings = usage_payload(policy_path)["providers"]
+    if force or "codex" in quota.stale_providers(readings, ["codex"], max_age_min=10):
+        if probe_codex_quota(policy_path) is None:
+            raise PlanError("Codex printed no fresh rate-limit information; refresh quota before starting this wave")
 
 
 def parse_agy_models(text: str) -> List[Dict[str, str]]:
@@ -1797,8 +1841,13 @@ def quota_samples(
                 windows[name] = round(max(0.0, last["usedPercent"] - first["usedPercent"]) / len(mine), 4)
         if windows:
             models = {worker["model"] for worker in mine}
+            mine_ids = {worker["id"] for worker in mine}
+            weighted = [quota.weighted_tokens(normalized_usage(outcome.get("metrics", {}).get("usage", {})))
+                        for outcome in outcomes if outcome["id"] in mine_ids]
             samples.append({"provider": provider, "model": models.pop() if len(models) == 1 else None,
-                            "workers": len(mine), "observedAt": end["observedAt"], "perWorker": windows})
+                            "workers": len(mine), "observedAt": end["observedAt"], "perWorker": windows,
+                            "weightedTokensPerWorker": sum(weighted) / len(mine),
+                            "source": "observed-percent-delta"})
     return samples
 
 
@@ -1812,6 +1861,8 @@ def quota_forecast(workers: Sequence[Dict[str, Any]], policy_path: Path, usage: 
         reading = usage["providers"][provider]
         history = [sample for sample in samples if sample["provider"] == provider]
         entry: Dict[str, Any] = {"workers": len(mine), "samples": len(history), "windows": {}}
+        weighted = [sample["weightedTokensPerWorker"] for sample in history if sample.get("weightedTokensPerWorker", 0) > 0]
+        entry["projectedWeightedTokens"] = round(sorted(weighted)[len(weighted) // 2] * len(mine), 1) if weighted else None
         for name in MAIN_QUOTA_WINDOWS:
             if name not in reading["windows"]:
                 continue
@@ -1821,7 +1872,8 @@ def quota_forecast(workers: Sequence[Dict[str, Any]], policy_path: Path, usage: 
                 same = [sample["perWorker"][name] for sample in history if sample["model"] == worker["model"] and name in sample["perWorker"]]
                 pool = same if len(same) >= QUOTA_FORECAST_MIN_SAMPLES else [
                     sample["perWorker"][name] for sample in history if name in sample["perWorker"]]
-                if len(pool) < QUOTA_FORECAST_MIN_SAMPLES:
+                if len(pool) < QUOTA_FORECAST_MIN_SAMPLES and not any(
+                        sample.get("source") == "observed-percent-delta" and name in sample["perWorker"] for sample in history):
                     shares = None
                     break
                 recent = sorted(pool[-QUOTA_FORECAST_SAMPLES:])
@@ -2731,7 +2783,7 @@ def validate_acceptance(raw: Any, worker_id: str, mode: str) -> Optional[Dict[st
     label = f"worker {worker_id}.acceptance"
     if not isinstance(raw, dict):
         raise PlanError(f"{label} must be an object with command and args")
-    unknown = set(raw) - {"command", "args", "cwd", "timeoutSeconds", "prepare"}
+    unknown = set(raw) - {"command", "args", "cwd", "timeoutSeconds", "prepare", "lock"}
     if unknown:
         raise PlanError(f"{label} has unknown fields: {', '.join(sorted(unknown))}")
     if mode != "write":
@@ -2744,6 +2796,10 @@ def validate_acceptance(raw: Any, worker_id: str, mode: str) -> Optional[Dict[st
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 86400:
         raise PlanError(f"{label}.timeoutSeconds must be between 1 and 86400")
     acceptance = {"command": command, "args": args, "cwd": cwd, "timeoutSeconds": timeout}
+    if "lock" in raw:
+        if not isinstance(raw["lock"], str) or not raw["lock"].strip():
+            raise PlanError(f"{label}.lock must be a non-empty string")
+        acceptance["lock"] = raw["lock"]
     prepare = validate_prepare(raw.get("prepare", []), f"{label}.prepare")
     if prepare:
         acceptance["prepare"] = prepare
@@ -2850,6 +2906,7 @@ def validate_attachments(
     cwd: Path,
     isolate: bool,
     allowed_roots: Optional[Sequence[Path]] = None,
+    explicit: bool = False,
 ) -> List[str]:
     if raw is None:
         return []
@@ -2862,10 +2919,12 @@ def validate_attachments(
     for value in raw:
         text = require_string(value, f"worker {worker_id}.attachments")
         path = Path(text).expanduser()
-        if not path.is_absolute():
+        explicitly_absolute = path.is_absolute()
+        if not explicitly_absolute:
             path = cwd / path
         path = path.resolve()
-        if allowed_roots is not None and not any(is_inside(path, root) for root in allowed_roots):
+        if (allowed_roots is not None and not (explicit and explicitly_absolute)
+                and not any(is_inside(path, root) for root in allowed_roots)):
             raise PlanError(
                 f"worker {worker_id} attachment {path} is outside the allowed trust roots "
                 f"(cwdRoots, plan directory, or orchestration folder: {', '.join(str(root) for root in allowed_roots)}); "
@@ -2923,6 +2982,8 @@ def load_task(worker: Dict[str, Any], plan_dir: Path, orchestration: Optional[Pa
     contract = WORKER_CONTRACT
     if worker.get("mode") == "write":
         contract = f"{contract}\n- {FORMATTER_SCOPE_NOTE}"
+        if not re.search(r"test.{0,40}budget|budget.{0,40}test|(?:at most|maximum|max|only|no more than)\s+(?:\d+|one|two|once|twice).{0,40}(?:test|run|execution)|test.{0,50}(?:at most|no more than|twice|\bonce\b|\b\d+\s*times)", task, re.I):
+            contract = f"{contract}\n- {TEST_BUDGET_NOTE}"
     return f"{task.rstrip()}\n\n{contract}\n"
 
 
@@ -3060,9 +3121,12 @@ def validate_plan(
         "defaultTimeoutSeconds",
         "budget",
         "workers",
+        "allowConserved",
     }
     if unknown:
         raise PlanError(f"unknown plan fields: {', '.join(sorted(unknown))}")
+    allowed_conserved = validate_provider_list(raw.get("allowConserved", []), "plan.allowConserved", allow_empty=True)
+    policy["conserveProviders"] = [p for p in policy["conserveProviders"] if p not in allowed_conserved]
     if raw.get("version") != PLAN_VERSION:
         raise PlanError(f"plan.version must be {PLAN_VERSION}")
     title = optional_note(raw.get("title"), "plan.title", NOTE_LIMITS["title"])
@@ -3109,6 +3173,7 @@ def validate_plan(
             "isolate",
             "seedPaths",
             "attachments",
+            "attach",
             "model",
             "effort",
             "tier",
@@ -3191,6 +3256,11 @@ def validate_plan(
         attachments = validate_attachments(
             item.get("attachments", []), worker_id, cwd, isolate, allowed_roots=attachment_roots
         )
+        attach = validate_attachments(
+            item.get("attach", []), worker_id, cwd, isolate, allowed_roots=attachment_roots, explicit=True
+        )
+        # Validate the combined count and filenames as well as each alias's trust rules.
+        all_attachments = validate_attachments(attachments + attach, worker_id, cwd, isolate)
         worktree_recipe = item.get("worktreeRecipe", True)
         if not isinstance(worktree_recipe, bool):
             raise PlanError(f"worker {worker_id} worktreeRecipe must be a boolean")
@@ -3314,6 +3384,7 @@ def validate_plan(
             "isolate": isolate,
             "seedPaths": seed_paths,
             "attachments": attachments,
+            "attach": attach,
             "worktreeRecipe": worktree_recipe,
             "worktreeSetup": recipe["setup"] if recipe is not None and recipe_trusted else [],
             "worktreeRecipeSetup": recipe["setup"] if recipe is not None else [],
@@ -3381,7 +3452,9 @@ def validate_plan(
         prompt_in_argument = chosen_provider in ("agy", "kimi") or (
             chosen_provider == "custom" and normalized["promptTransport"] == "argument"
         )
-        effective_task = task_with_attachments_preview(task, attachments, isolate, chosen_provider)
+        effective_task = task_with_attachments_preview(
+            task, all_attachments, isolate, chosen_provider, ATTACH_DIR if attach else ATTACHMENTS_DIR
+        )
         if prompt_in_argument and max(len(effective_task), argument_length(effective_task)) > ARGUMENT_PROMPT_LIMIT:
             raise PlanError(
                 f"worker {worker_id} task is {len(effective_task)} characters, but {chosen_provider} takes its prompt "
@@ -3416,6 +3489,7 @@ def validate_plan(
         "phase": phase,
         "strategy": strategy,
         "requestedStrategy": requested_strategy,
+        "allowConserved": allowed_conserved,
         "maxConcurrent": max_concurrent,
         "defaultTimeoutSeconds": default_timeout,
         "budget": budget,
@@ -3826,10 +3900,13 @@ def git_hooks_directory() -> tempfile.TemporaryDirectory:
     return tempfile.TemporaryDirectory(prefix="alethe-empty-hooks-")
 
 
-def internal_git(cwd: Path, args: Sequence[str], input_bytes: Optional[bytes], timeout: float) -> subprocess.CompletedProcess:
+def internal_git(cwd: Path, args: Sequence[str], input_bytes: Optional[bytes], timeout: float,
+                 index_file: Optional[Path] = None) -> subprocess.CompletedProcess:
     environment = {key: value for key, value in os.environ.items()
                    if key not in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
                    and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    if index_file is not None:
+        environment["GIT_INDEX_FILE"] = str(index_file)
     # System config stays: it is admin-owned and carries core.autocrlf on Git for Windows.
     hooks = git_hooks_directory()
     # check-ignore takes literal paths already and rejects pathspec magic.
@@ -3880,14 +3957,15 @@ def is_attachment_path(path: str) -> bool:
     normalized = path.replace("\\", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
-    return normalized == ATTACHMENTS_DIR or normalized.startswith(f"{ATTACHMENTS_DIR}/")
+    return any(normalized == folder or normalized.startswith(f"{folder}/")
+               for folder in (ATTACHMENTS_DIR, ATTACH_DIR))
 
 
-def exclude_attachments(root: Path) -> None:
+def exclude_attachments(root: Path, folder: str = ATTACHMENTS_DIR) -> None:
     if not in_git_worktree(root):
         return
     with EXCLUDE_LOCK:
-        if git_returncode(root, ["check-ignore", "-q", f"{ATTACHMENTS_DIR}/probe"]) == 0:
+        if git_returncode(root, ["check-ignore", "-q", f"{folder}/probe"]) == 0:
             return
         exclude = Path(run_git(root, ["rev-parse", "--git-path", "info/exclude"]).decode().strip())
         if not exclude.is_absolute():
@@ -3897,7 +3975,7 @@ def exclude_attachments(root: Path) -> None:
         with exclude.open("a", encoding="utf-8") as handle:
             if existing and not existing.endswith("\n"):
                 handle.write("\n")
-            handle.write(ATTACHMENTS_EXCLUDE + "\n")
+            handle.write(f"/{folder}/\n")
 
 
 def _unlink_if_linked(path: Path) -> None:
@@ -3919,6 +3997,7 @@ def _copy_attachments_to_dir(attachments: Sequence[str], root: Path, dest_dir: P
         _unlink_if_linked(target)
         safe_target = safe_destination(root, target)
         if safe_target.exists():
+            safe_target.chmod(safe_target.stat().st_mode | 0o200)
             safe_target.unlink()
         shutil.copy2(src, safe_target)
         copied.append(safe_target)
@@ -3926,13 +4005,13 @@ def _copy_attachments_to_dir(attachments: Sequence[str], root: Path, dest_dir: P
 
 
 def task_with_attachments_preview(
-    task: str, attachments: Sequence[str], isolate: bool, provider: str
+    task: str, attachments: Sequence[str], isolate: bool, provider: str, folder: str = ATTACHMENTS_DIR
 ) -> str:
     if not attachments:
         return task
     base = task.rstrip()
     if isolate or provider == "agy":
-        notes = [f"Attached file {Path(raw).name} is at {ATTACHMENTS_DIR}/{Path(raw).name}" for raw in attachments]
+        notes = [f"Attached file {Path(raw).name} is at {folder}/{Path(raw).name}" for raw in attachments]
         return base + "\n\n" + "\n".join(notes) + "\n"
     sections = []
     for raw in attachments:
@@ -3943,16 +4022,20 @@ def task_with_attachments_preview(
 
 
 def apply_worker_attachments(worker: Dict[str, Any], cwd: Path, worker_dir: Optional[Path] = None) -> str:
-    attachments = worker.get("attachments") or []
+    attachments = list(dict.fromkeys([*(worker.get("attachments") or []), *(worker.get("attach") or [])]))
     if not attachments:
         return worker["task"]
     task = worker["task"].rstrip()
+    folder = ATTACH_DIR if worker.get("attach") else ATTACHMENTS_DIR
     if worker["isolate"]:
-        dest_dir = cwd / ATTACHMENTS_DIR
-        _copy_attachments_to_dir(attachments, cwd, dest_dir)
+        dest_dir = cwd / folder
+        copied = _copy_attachments_to_dir(attachments, cwd, dest_dir)
+        if worker.get("attach"):
+            for path in copied:
+                path.chmod(path.stat().st_mode & ~0o222)
         if in_git_worktree(cwd):
-            exclude_attachments(cwd)
-        notes = [f"Attached file {Path(raw).name} is at {ATTACHMENTS_DIR}/{Path(raw).name}" for raw in attachments]
+            exclude_attachments(cwd, folder)
+        notes = [f"Attached file {Path(raw).name} is at {folder}/{Path(raw).name}" for raw in attachments]
         return task + "\n\n" + "\n".join(notes) + "\n"
     if worker["provider"] == "agy" and worker_dir is not None:
         dest_dir = worker_dir / ATTACHMENTS_DIR
@@ -4338,6 +4421,13 @@ def build_invocation(
             args += ["--setting-sources", "user"]
         if "--permission-prompts" in help_text:
             args += ["--permission-prompts", "none"]
+        if mode == "write" and "--allowedTools" in help_text:
+            allowed = merged_allow_commands(worker, cwd)
+            acceptance = worker.get("acceptance")
+            if acceptance:
+                allowed.append(command_line([acceptance["command"], *acceptance.get("args", [])]))
+            if allowed:
+                args += ["--allowedTools", *[f"Bash({command}:*)" for command in dict.fromkeys(allowed)]]
         if not claude_skills and "--disable-slash-commands" in help_text:
             args.append("--disable-slash-commands")
         if can_disallow:
@@ -4375,7 +4465,7 @@ def build_invocation(
             args.append("--disable-slash-commands")
         if "--add-dir" in help_text:
             args += ["--add-dir", str(cwd)]
-            if worker.get("reviewDiff") or (worker.get("attachments") and not worker.get("isolate")):
+            if worker.get("reviewDiff") or ((worker.get("attachments") or worker.get("attach")) and not worker.get("isolate")):
                 # A diff or non-isolated attachment is read from the worker folder.
                 args += ["--add-dir", str(worker_dir)]
         if model:
@@ -4897,14 +4987,28 @@ def extract_metrics(values: Sequence[Any]) -> Dict[str, Any]:
     metrics: Dict[str, Any] = {}
     turns = []
     final = None
+    cumulative = None
+    partial = None
     for value in values:
         if not isinstance(value, dict):
             continue
         usage = value.get("usage") or value.get("tokenUsage") or value.get("token_usage")
+        payload = value.get("payload") if isinstance(value.get("payload"), dict) else value
+        if payload.get("type") == "token_count":
+            info = payload.get("info") or {}
+            usage = info.get("total_token_usage") or info.get("last_token_usage") or usage
+            if info.get("total_token_usage"):
+                cumulative = normalized_usage(info["total_token_usage"])
+        message = value.get("message")
+        if not usage and isinstance(message, dict):
+            usage = message.get("usage")
         if isinstance(usage, dict) and usage:
             metrics["usage"] = normalized_usage(usage)
             if value.get("type") == "turn.completed":
                 turns.append(normalized_usage(usage))
+                partial = None
+            else:
+                partial = metrics["usage"]
             if value.get("type") == "result":
                 final = metrics["usage"]
         cost = number(value.get("total_cost_usd"))
@@ -4923,7 +5027,10 @@ def extract_metrics(values: Sequence[Any]) -> Dict[str, Any]:
             if part_cost is not None:
                 metrics["totalCostUsd"] = part_cost
     if turns:
-        metrics["usage"] = {key: sum(turn.get(key, 0) for turn in turns) for key in set().union(*turns)}
+        counted = turns + ([partial] if partial is not None and cumulative is None else [])
+        metrics["usage"] = {key: sum(turn.get(key, 0) for turn in counted) for key in set().union(*counted)}
+    if cumulative is not None:
+        metrics["usage"] = cumulative
     if final is not None:
         metrics["usage"] = final
     return metrics
@@ -5011,6 +5118,34 @@ def capture_diff(cwd: Path, worker_dir: Path, isolated: bool) -> Tuple[Optional[
     diff_path = worker_dir / "diff.patch"
     diff_path.write_bytes(patch)
     return diff_path, None
+
+
+RED_ONLY_PROMPT = (
+    "You stopped at TDD red. Implement the production code so the new tests pass; do not weaken the tests."
+)
+
+
+def red_only_diff(cwd: Path, result_text: str, acceptance: Optional[Dict[str, Any]]) -> bool:
+    """Require failing checks (or an explicit red handoff) and a nonempty test-only diff."""
+    failed = acceptance is not None and acceptance.get("passed") is False
+    reported_red = re.search(
+        r"\b(?:tests?\s+(?:(?:are|is|still|now|currently)\s+)*(?:fail(?:s|ing|ed)?|red)\b"
+        r"|(?:new\s+)?tests?\s+(?:do(?:es)?\s+not|don't|doesn't)\s+pass\b"
+        r"|failing\s+(?:new\s+)?tests?\b|TDD\s+red\b|red\s+phase\b"
+        r"|FAILED\s*\((?:failures|errors)=)", result_text, re.IGNORECASE,
+    )
+    if not failed and not reported_red:
+        return False
+    try:
+        paths = [path for path in run_git(cwd, ["diff", "--no-renames", "--name-only", "-z", "HEAD"])
+                 .decode("utf-8", errors="surrogateescape").split("\0") if path and not is_attachment_path(path)]
+    except PlanError:
+        return False
+    return bool(paths) and all(
+        any(part.lower() in {"tests", "test", "spec", "__tests__"} for part in path.replace("\\", "/").split("/")[:-1])
+        or re.search(r"test|spec", path.replace("\\", "/").rsplit("/", 1)[-1], re.IGNORECASE)
+        for path in paths
+    )
 
 
 def checkout_changed(cwd: Path) -> bool:
@@ -5202,6 +5337,46 @@ def run_step_commands(
     return records
 
 
+@contextlib.contextmanager
+def acceptance_lock(acceptance: Optional[Dict[str, Any]], timeout: Optional[float] = None):
+    """Machine-wide advisory lock; OS ownership also releases it on process death."""
+    name = (acceptance or {}).get("lock")
+    if not name:
+        yield
+        return
+    timeout = (acceptance or {}).get("timeoutSeconds", DEFAULT_ACCEPTANCE_TIMEOUT) if timeout is None else timeout
+    root = orchestrations_home() / "locks"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / (hashlib.sha256(name.encode("utf-8")).hexdigest() + ".lock")
+    with path.open("a+b") as handle:
+        if path.stat().st_size == 0:
+            handle.write(b"\0")
+            handle.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise PlanError(f"Timed out waiting for acceptance lock {name!r} after {timeout}s")
+                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def run_prepare(acceptance: Dict[str, Any], cwd: Path, worker_dir: Path) -> List[Dict[str, Any]]:
     """Run the prepare commands in order; a failure is recorded and never stops the acceptance check."""
     target = cwd / acceptance["cwd"] if acceptance["cwd"] else cwd
@@ -5241,6 +5416,8 @@ def run_acceptance(acceptance: Dict[str, Any], cwd: Path, worker_dir: Path) -> D
         "command": [acceptance["command"], *acceptance["args"]], "cwd": str(target),
         "exitCode": None, "timedOut": False, "durationSeconds": 0.0, "logPath": str(log_path), "tail": "", "error": None,
     }
+    if acceptance.get("lock"):
+        record["lock"] = acceptance["lock"]
     started = time.monotonic()
     environment = acceptance_environment()
     try:
@@ -5810,6 +5987,9 @@ def run_worker_with_failover(
     handoff_error: Optional[str] = None
     attempt = 0
     fix_turns = 0
+    red_only_resumed = False
+    if worker.get("budget") and worker.get("strategy") != DELEGATE_STRATEGY:
+        tracker = BudgetTracker(worker["budget"], max_concurrent=1, workers=1, parents=(tracker,))
     while True:
         outcome = run_worker(worker, run_id if not attempt else f"{run_id}-r{attempt}", run_dir, state,
                              help_cache, help_lock, registry, tracker, checkouts)
@@ -5884,16 +6064,20 @@ def run_worker_with_failover(
             worker = {**restart, "failover": attempts}
             continue
         if (
-            outcome.get("failureKind") == "acceptance_failed"
+            (outcome.get("failureKind") == "acceptance_failed"
+             or (outcome.get("failureKind") == "red_only" and not red_only_resumed))
             and worker.get("mode") == "write"
-            and worker.get("isolate")
-            and worker.get("acceptance")
+            and (outcome.get("failureKind") == "red_only"
+                 or (worker.get("isolate") and worker.get("acceptance")))
             and not worker.get("freeProposal")
-            and not worker.get("continued")
+            and (not worker.get("continued") or outcome.get("failureKind") == "red_only")
             and worker.get("strategy") != DELEGATE_STRATEGY
-            and fix_turns < worker.get("acceptanceRetries", 1)
+            and (outcome.get("failureKind") == "red_only"
+                 or fix_turns < worker.get("acceptanceRetries", 1))
         ):
-            wt = Path(outcome["worktree"]) if outcome.get("worktree") else None
+            is_red = outcome.get("failureKind") == "red_only"
+            wt = Path(outcome["worktree"]) if outcome.get("worktree") else (
+                Path(worker["cwd"]) if is_red and not worker.get("isolate") else None)
             if wt is None or not wt.is_dir():
                 break
             with tracker.lock:
@@ -5911,9 +6095,11 @@ def run_worker_with_failover(
             acc = outcome.get("acceptance") or {}
             acc_cmd = command_line(
                 acc.get("command") or [worker["acceptance"]["command"], *worker["acceptance"]["args"]]
-            )
+            ) if worker.get("acceptance") else ""
             acc_tail = acc.get("tail", "")
-            reason = f"acceptance failed; fix turn {fix_turns}"
+            reason = "red_only; implement production code" if is_red else f"acceptance failed; fix turn {fix_turns}"
+            if is_red:
+                red_only_resumed = True
             attempts = [
                 *attempts,
                 {
@@ -5927,9 +6113,13 @@ def run_worker_with_failover(
             worker = {
                 **worker,
                 "reuseWorktree": str(wt),
-                "task": handoff.fix_brief(original_task, acc_cmd, acc_tail),
+                "task": (original_task + "\n\n" + RED_ONLY_PROMPT if is_red
+                         else handoff.fix_brief(original_task, acc_cmd, acc_tail)),
                 "failover": attempts,
             }
+            if is_red:
+                worker["resume"] = (outcome.get("sessionId") if PROVIDER_CAPABILITIES.get(
+                    worker["provider"], {}).get("resume") else None)
             continue
         if outcome.get("failureKind") not in (*QUOTA_FAILURES, "model_unavailable"):
             break
@@ -5989,6 +6179,9 @@ def run_worker_with_failover(
         attempts = worker["failover"]
     if handoff_error is not None:
         outcome["handoffError"] = handoff_error
+    if red_only_resumed:
+        outcome["redOnlyResumed"] = True
+        state.update_worker(worker["id"], {"redOnlyResumed": True})
     if attempts or handoff_error is not None:
         outcome["failover"] = attempts
         atomic_write_json(run_dir / "workers" / worker["id"] / "outcome.json", outcome)
@@ -6457,7 +6650,10 @@ def run_worker(
                 run_git(cwd, ["add", "-A"])
                 run_git(cwd, ["-c", "user.name=alethe", "-c", "user.email=alethe@local",
                               "commit", "--allow-empty", "-qm", "alethe: worktree setup baseline"])
-        if worker.get("attachments"):
+        if outcome["worktree"]:
+            previous = read_optional_json(worker_dir / "outcome.json") or {}
+            outcome["baseCommit"] = previous.get("baseCommit") or run_git(cwd, ["rev-parse", "HEAD"]).decode().strip()
+        if worker.get("attachments") or worker.get("attach"):
             worker = {**worker, "task": apply_worker_attachments(worker, cwd, worker_dir)}
             prompt_path.write_text(worker["task"], encoding="utf-8")
         timeout = worker["timeoutSeconds"]
@@ -6489,6 +6685,7 @@ def run_worker(
                 "startedAt": outcome["startedAt"],
                 "cwd": str(cwd),
                 "worktree": outcome["worktree"],
+                "baseCommit": outcome.get("baseCommit"),
                 "costCapUsd": applied_cost_cap,
             },
         )
@@ -6705,30 +6902,31 @@ def run_worker(
             except (OSError, PlanError) as proposal_error:
                 status, kind, error = "failed", "invalid_output", str(proposal_error)
         prepare = (worker.get("acceptance") or {}).get("prepare")
-        if prepare and status == "succeeded" and worker["mode"] == "write" and worker["isolate"]:
-            # A worker already out of scope gets no host command run over its files.
-            early = checkout_snapshot(guard_root, ignore=[run_dir]) if guard_root else None
-            if not guard or (early is not None and not path_guard_violations(guard, guard_before, early)):
-                outcome["prepare"] = run_prepare(worker["acceptance"], cwd, worker_dir)
-        if guard and guard_root is not None and guard_before is not None:
-            guard_after = checkout_snapshot(guard_root, ignore=[run_dir])
-            if guard_after is None:
-                scope_violations = [{"path": "*", "reason": "cannot snapshot the worktree after the run"}]
-            else:
-                scope_violations = path_guard_violations(guard, guard_before, guard_after)
-            if scope_violations and status == "succeeded":
-                status, kind, reset_hint = "failed", "scope_violation", None
-                error = "changed paths outside its scope: " + ", ".join(
-                    f"{item['path']} ({item['reason']})" for item in scope_violations[:5])
-        if worker.get("acceptance") and status == "succeeded":
-            acceptance = run_acceptance(worker["acceptance"], cwd, worker_dir)
-            if not acceptance["passed"]:
-                status, kind, reset_hint = "failed", "acceptance_failed", None
-                reason = acceptance["error"] or (
-                    "timed out" if acceptance["timedOut"] else f"exited {acceptance['exitCode']}")
-                error = f"acceptance check {reason}"
-                if handoff.get("workerStatus") == "DONE":
-                    error += " although the worker reported STATUS: DONE"
+        with acceptance_lock(worker.get("acceptance") if status == "succeeded" else None):
+            if prepare and status == "succeeded" and worker["mode"] == "write" and worker["isolate"]:
+                # A worker already out of scope gets no host command run over its files.
+                early = checkout_snapshot(guard_root, ignore=[run_dir]) if guard_root else None
+                if not guard or (early is not None and not path_guard_violations(guard, guard_before, early)):
+                    outcome["prepare"] = run_prepare(worker["acceptance"], cwd, worker_dir)
+            if guard and guard_root is not None and guard_before is not None:
+                guard_after = checkout_snapshot(guard_root, ignore=[run_dir])
+                if guard_after is None:
+                    scope_violations = [{"path": "*", "reason": "cannot snapshot the worktree after the run"}]
+                else:
+                    scope_violations = path_guard_violations(guard, guard_before, guard_after)
+                if scope_violations and status == "succeeded":
+                    status, kind, reset_hint = "failed", "scope_violation", None
+                    error = "changed paths outside its scope: " + ", ".join(
+                        f"{item['path']} ({item['reason']})" for item in scope_violations[:5])
+            if worker.get("acceptance") and status == "succeeded":
+                acceptance = run_acceptance(worker["acceptance"], cwd, worker_dir)
+                if not acceptance["passed"]:
+                    status, kind, reset_hint = "failed", "acceptance_failed", None
+                    reason = acceptance["error"] or (
+                        "timed out" if acceptance["timedOut"] else f"exited {acceptance['exitCode']}")
+                    error = f"acceptance check {reason}"
+                    if handoff.get("workerStatus") == "DONE":
+                        error += " although the worker reported STATUS: DONE"
         diff_path, diff_error = (
             capture_diff(cwd, worker_dir, worker["isolate"]) if worker["mode"] == "write" else (None, None)
         )
@@ -6853,19 +7051,20 @@ def run_worker(
                                 status, kind, reset_hint = "failed", "scope_violation", None
                                 error = "changed paths outside its scope: " + ", ".join(
                                     f"{item['path']} ({item['reason']})" for item in scope_violations[:5])
-                        if prepare and status == "succeeded" and worker["isolate"]:
-                            early = checkout_snapshot(guard_root, ignore=[run_dir]) if guard_root else None
-                            if not guard or (early is not None and not path_guard_violations(guard, guard_before, early)):
-                                outcome["prepare"] = run_prepare(worker["acceptance"], cwd, worker_dir)
-                        if worker.get("acceptance") and status == "succeeded":
-                            acceptance = run_acceptance(worker["acceptance"], cwd, worker_dir)
-                            if not acceptance["passed"]:
-                                status, kind, reset_hint = "failed", "acceptance_failed", None
-                                reason = acceptance["error"] or (
-                                    "timed out" if acceptance["timedOut"] else f"exited {acceptance['exitCode']}")
-                                error = f"acceptance check {reason}"
-                                if handoff.get("workerStatus") == "DONE":
-                                    error += " although the worker reported STATUS: DONE"
+                        with acceptance_lock(worker.get("acceptance") if status == "succeeded" else None):
+                            if prepare and status == "succeeded" and worker["isolate"]:
+                                early = checkout_snapshot(guard_root, ignore=[run_dir]) if guard_root else None
+                                if not guard or (early is not None and not path_guard_violations(guard, guard_before, early)):
+                                    outcome["prepare"] = run_prepare(worker["acceptance"], cwd, worker_dir)
+                            if worker.get("acceptance") and status == "succeeded":
+                                acceptance = run_acceptance(worker["acceptance"], cwd, worker_dir)
+                                if not acceptance["passed"]:
+                                    status, kind, reset_hint = "failed", "acceptance_failed", None
+                                    reason = acceptance["error"] or (
+                                        "timed out" if acceptance["timedOut"] else f"exited {acceptance['exitCode']}")
+                                    error = f"acceptance check {reason}"
+                                    if handoff.get("workerStatus") == "DONE":
+                                        error += " although the worker reported STATUS: DONE"
                         diff_path, diff_error = capture_diff(cwd, worker_dir, worker["isolate"])
                     finalize_info = {
                         "status": fin_outcome_status,
@@ -6873,6 +7072,11 @@ def run_worker(
                         "resultFirstPath": str(first_result_path),
                         "error": fin_turn["reason"],
                     }
+        if (worker["mode"] == "write" and diff_path is not None
+                and kind in (None, "error", "acceptance_failed")
+                and red_only_diff(cwd, result_text, acceptance)):
+            status, kind, reset_hint = "failed", "red_only", None
+            error = RED_ONLY_PROMPT
         issue = environment_issue(error, tail_text(stderr_path, 40), result_text)
         if issue:
             outcome["environmentIssue"] = issue
@@ -6937,6 +7141,12 @@ def run_worker(
             registry.remove(process)
         if root is not None:
             checkouts.leave(root, worker_id)
+        if not metrics.get("usage") and stdout_path.is_file():
+            try:
+                metrics.update(extract_metrics(json_values(stdout_path.read_text(encoding="utf-8", errors="replace"),
+                                                         worker.get("outputFormat", "jsonl"))))
+            except (OSError, PlanError):
+                pass
         tracker.finish(worker_id, {} if charged_first else metrics)
         if unit_tracker is not None:
             unit_tracker.finish(worker_id, {} if charged_first else metrics)
@@ -6947,6 +7157,7 @@ def run_worker(
             status="failed",
             error=message,
             failureKind="not_installed" if message.startswith("executable not found") else "error",
+            metrics=metrics,
             stdoutPath=str(stdout_path),
             stderrPath=str(stderr_path),
         )
@@ -7261,13 +7472,13 @@ def orchestration_meta(folder: Optional[Path]) -> Dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
-def add_note(folder: Path, text: str, kind: str) -> Dict[str, Any]:
+def add_note(folder: Path, text: str, kind: str, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if not folder.is_dir():
         raise PlanError(f"not an orchestration folder: {folder}")
     note = optional_note(text, "note", NOTE_LIMITS["note"])
     if not note:
         raise PlanError("a note needs text")
-    entry = {"at": now_iso(), "kind": kind, "text": note}
+    entry = {"at": now_iso(), "kind": kind, "text": note, **(metadata or {})}
     with (folder / JOURNAL_FILE).open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return entry
@@ -8488,7 +8699,7 @@ def cited_outside_paths(worker: Dict[str, Any]) -> List[str]:
     text = task_text(worker)
     cwd_path = Path(worker["cwd"]).resolve()
     attached = set()
-    for raw_att in worker.get("attachments") or []:
+    for raw_att in [*(worker.get("attachments") or []), *(worker.get("attach") or [])]:
         try:
             attached.add(Path(raw_att).resolve())
         except (OSError, ValueError):
@@ -8587,7 +8798,7 @@ def plan_warnings(plan: Dict[str, Any], usage: Optional[Dict[str, Any]] = None) 
             )
         for cited in cited_outside_paths(worker):
             warnings.append(
-                f"worker {name} cites {cited}, outside its checkout; an isolated worker cannot read it: add it to attachments"
+                f"worker {name} cites {cited}, outside its checkout; an isolated worker cannot read it: add it to attachments (or attach for explicitly named external files)"
             )
     return warnings
 
@@ -8726,6 +8937,7 @@ def detach_run(
     refresh_usage(policy_path)
     plan = validate_plan(read_json(plan_path) if raw_plan is None else raw_plan, plan_path.resolve(),
                          load_policy(policy_path), strategy, policy_path, orchestration, allow_strong=allow_strong)
+    refresh_wave_codex(plan, policy_path)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if not allow_low_quota:
         refuse_low_quota(plan["workers"], policy_path)
@@ -8820,6 +9032,7 @@ def run_batch(
         plan_data = raw_plan if raw_plan is not None else read_json(plan_path)
         plan = validate_plan(plan_data, plan_path.resolve(), load_policy(policy_path),
                              strategy_override, policy_path, orchestration, allow_strong=allow_strong)
+    refresh_wave_codex(plan, policy_path)
     plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
     if reuse_worktrees:
         plan["workers"] = [
@@ -8869,6 +9082,10 @@ def run_batch(
     atomic_write_json(
         run_dir / "plan.json", plan_payload(plan, plan_path.resolve(), policy_path, dry_run=False)
     )
+    if plan.get("allowConserved"):
+        folder = orchestration or run_dir
+        add_note(folder, "Wave allows conserved providers: " + ", ".join(plan["allowConserved"]), "change",
+                 {"allowConserved": plan["allowConserved"]})
     if nested is None and requested_run_dir is not None and not is_temp_run_dir(run_dir):
         try:
             set_current(run_dir.parent if (run_dir.parent / ORCHESTRATION_FILE).is_file() else run_dir)
@@ -9072,6 +9289,79 @@ def find_fix_run(worker_id: str, requested: Optional[Path]) -> Tuple[Path, Dict[
     raise PlanError(f"worker {worker_id!r} not found; looked in: {', '.join(looked)}")
 
 
+def integrate_worker_command(args: argparse.Namespace) -> int:
+    run_dir, state = find_fix_run(args.worker_id, args.run)
+    worker_dir = run_dir / "workers" / args.worker_id
+    outcome = read_optional_json(worker_dir / "outcome.json") or {}
+    recorded = state["workers"][args.worker_id]
+    worktree_raw = outcome.get("worktree") or recorded.get("worktree")
+    if not isinstance(worktree_raw, str) or not Path(worktree_raw).is_dir():
+        raise PlanError(f"worktree for worker {args.worker_id} does not exist: {worktree_raw or 'none'}")
+    worktree = Path(worktree_raw).resolve()
+    target = Path(run_git(Path.cwd(), ["rev-parse", "--show-toplevel"]).decode().strip()).resolve()
+    if target == worktree:
+        raise PlanError("integrate must be invoked from a different checkout than the worker's worktree")
+    source_common = run_git(worktree, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).strip()
+    target_common = run_git(target, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).strip()
+    if source_common != target_common:
+        raise PlanError("worker worktree and invoking checkout must belong to the same repository")
+    base = outcome.get("baseCommit") or recorded.get("baseCommit") or "HEAD"
+    plan = read_optional_json(run_dir / "plan.json") or {}
+    planned = next((entry for entry in plan.get("workers", []) if entry.get("id") == args.worker_id), {})
+    allowed = planned.get("allowedPaths", recorded.get("allowedPaths"))
+    if allowed is None and isinstance(state.get("planPath"), str):
+        original = read_optional_json(Path(state["planPath"])) or {}
+        entry = next((entry for entry in original.get("workers", []) if entry.get("id") == args.worker_id), {})
+        allowed = entry.get("allowedPaths")
+    tracked = run_git(worktree, ["diff", "--name-only", "--no-renames", "-z", base, "--"])
+    untracked = run_git(worktree, ["ls-files", "--others", "--exclude-standard", "-z"])
+    paths = sorted({path.decode("utf-8", errors="surrogateescape") for path in (tracked + untracked).split(b"\0") if path})
+    paths = [path for path in paths if not is_attachment_path(path)
+             and (allowed is None or matches_any(path, allowed))]
+    # A private index captures untracked files without staging anything in the worker checkout.
+    with tempfile.TemporaryDirectory(prefix="alethe-integrate-") as scratch:
+        index = Path(scratch) / "index"
+
+        def index_git(options: Sequence[str]) -> bytes:
+            result = internal_git(worktree, options, None, GIT_TIMEOUT_SECONDS, index_file=index)
+            if result.returncode:
+                raise PlanError(result.stderr.decode("utf-8", errors="replace").strip())
+            return result.stdout
+
+        index_git(["read-tree", base])
+        if paths:
+            index_git(["add", "-A", "--", *paths])
+        patch = index_git(["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", base, "--"])
+    (worker_dir / "diff.patch").write_bytes(patch)
+    if patch.strip():
+        options = ["apply", "--3way"]
+        if args.check:
+            options.append("--check")
+        result = internal_git(target, options, patch, GIT_TIMEOUT_SECONDS)
+        if args.check and result.returncode == 0:
+            # --check alone can accept a three-way merge with conflicts. Merge into a
+            # copy of the invoking index too, without writing its index or working files.
+            with tempfile.TemporaryDirectory(prefix="alethe-integrate-check-") as scratch:
+                real_index = Path(run_git(target, ["rev-parse", "--git-path", "index"]).decode().strip())
+                if not real_index.is_absolute():
+                    real_index = target / real_index
+                check_index = Path(scratch) / "index"
+                shutil.copy2(real_index, check_index)
+                result = internal_git(target, ["apply", "--cached", "--3way"], patch,
+                                      GIT_TIMEOUT_SECONDS, index_file=check_index)
+        if result.returncode:
+            conflicts = run_git(target, ["diff", "--name-only", "--diff-filter=U", "-z"])
+            for path in conflicts.split(b"\0"):
+                if path:
+                    print("Conflict: " + path.decode("utf-8", errors="replace"), file=sys.stderr)
+            print(result.stderr.decode("utf-8", errors="replace").strip(), file=sys.stderr)
+            return 1
+    if not args.check and not args.no_mark:
+        mark_payload(run_dir, args.worker_id, "used", "integrate applied the worker patch")
+    print(f"{args.worker_id}: " + ("patch applies" if args.check else "integrated"))
+    return 0
+
+
 def inherited_acceptance(record: Mapping[str, Any], worktree: str) -> Optional[Dict[str, Any]]:
     """A plan's acceptance block, rebuilt from a recorded acceptance result when that is all there is."""
     value = record.get("acceptance")
@@ -9083,6 +9373,8 @@ def inherited_acceptance(record: Mapping[str, Any], worktree: str) -> Optional[D
     if not command:
         return None
     rebuilt: Dict[str, Any] = {"command": command[0], "args": command[1:]}
+    if value.get("lock"):
+        rebuilt["lock"] = value["lock"]
     if isinstance(value.get("cwd"), str):
         try:
             relative = Path(value["cwd"]).resolve().relative_to(Path(worktree).resolve()).as_posix()
@@ -9181,6 +9473,7 @@ def fix_worker_command(args: argparse.Namespace, policy_path: Path) -> int:
         "allowedPaths",
         "forbiddenPaths",
         "attachments",
+        "attach",
         "acceptance",
         "tier",
         "requires",
@@ -9301,6 +9594,7 @@ def plan_payload(
                     for step in worker.get("worktreeRecipeSetup", [])
                 ],
                 "attachments": worker.get("attachments", []),
+                "attach": worker.get("attach", []),
                 "timeoutSeconds": worker["timeoutSeconds"],
                 "effectiveTimeoutSeconds": effective_timeout,
                 "promptChars": len(worker["task"]),
@@ -9321,6 +9615,13 @@ def plan_payload(
             }
         )
     advisory = preview_usage_cost(workers, policy_path)
+    known_models = models_payload(policy_path)["providers"]
+    model_warnings = []
+    for worker in workers:
+        provider = worker["provider"]
+        if worker.get("model") and provider in known_models and worker["model"] not in {
+                entry["model"] for entry in known_models[provider]["models"]}:
+            model_warnings.append(f"{worker['id']}: {provider} model {worker['model']} is not in the known `models` list")
     workers = [{**worker, **estimate} for worker, estimate in zip(workers, advisory["workers"])]
     try:
         refusal = quota_refusal(plan["workers"], policy_path)
@@ -9328,6 +9629,7 @@ def plan_payload(
         refusal = None
     return {
         "dryRun": dry_run,
+        "allowConserved": plan.get("allowConserved", []),
         "skillVersion": skill_version(),
         "planPath": str(plan_path),
         "policyPath": str(policy_path),
@@ -9353,7 +9655,7 @@ def plan_payload(
         "listPriceEstimate": {"label": advisory["label"], "asOf": advisory["asOf"]},
         "quotaForecast": advisory["quotaForecast"],
         "quotaRefusal": refusal,
-        "warnings": plan_warnings(plan, advisory_usage(policy_path)) + advisory["warnings"],
+        "warnings": plan_warnings(plan, advisory_usage(policy_path)) + advisory["warnings"] + model_warnings,
     }
 
 
@@ -9392,6 +9694,8 @@ def render_plan_view(preview: Dict[str, Any], usage: Dict[str, Any], master: Opt
         lines.append(PASSIVE_PROVIDER_LABELS.get(provider, provider) + " " + detail)
     if preview.get("quotaRefusal"):
         lines += ["", f"**Run would be refused:** {cell(preview['quotaRefusal'])}"]
+    for warning in preview.get("warnings", []):
+        lines.append(f"Warning: {cell(warning)}")
     if master is not None:
         lines += ["", f"**Master keeps:** {master}"]
     return "\n".join(lines) + "\n"
@@ -9590,6 +9894,7 @@ def collect_run(run_dir: Path, include_children: bool = True) -> Dict[str, Any]:
                 "workerStatus": handoff["workerStatus"],
                 "verdict": handoff["verdict"],
                 "failureKind": outcome.get("failureKind"),
+                "redOnlyResumed": outcome.get("redOnlyResumed", False),
                 "resetHint": outcome.get("resetHint"),
                 "permissionDenials": list(outcome.get("permissionDenials") or []),
                 "billedModels": list(outcome.get("billedModels") or []),
@@ -10055,10 +10360,53 @@ def budget_text(run: Dict[str, Any]) -> Optional[str]:
     return ", ".join(parts) or None
 
 
+def fix_chains(report: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Keep each recorded attempt once, in execution order, across waves."""
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for run in report.get("runs", []):
+        for worker in run.get("workers", []):
+            worker_id = worker["id"]
+            root = re.sub(r"(?:-fix\d*)+$", "", worker_id)
+            links = groups.setdefault(root, [])
+            attempt_root = Path(run["runDir"]) / "workers" if run.get("runDir") else None
+            attempts = []
+            if attempt_root and attempt_root.is_dir():
+                for path in attempt_root.iterdir():
+                    match = re.fullmatch(re.escape(worker_id) + r"\.attempt-(\d+)-.+", path.name)
+                    if match and path.is_dir():
+                        attempts.append((int(match[1]), path))
+            for _, path in sorted(attempts):
+                outcome = read_optional_json(path / "outcome.json")
+                if not isinstance(outcome, dict):
+                    continue
+                metrics = outcome.get("metrics") or {}
+                links.append({"id": path.name, "status": outcome.get("status"),
+                              "acceptance": outcome.get("acceptance"),
+                              "tokens": reported_total_tokens(metrics.get("usage"))})
+            links.append({key: worker.get(key) for key in ("id", "status", "acceptance", "tokens")})
+    return [{"id": root, "links": links, "tokens": summed([link.get("tokens") for link in links])}
+            for root, links in groups.items() if len(links) > 1]
+
+
+def fix_chain_lines(report: Dict[str, Any]) -> List[str]:
+    lines = []
+    for chain in fix_chains(report):
+        lines.append(" → ".join(link["id"] for link in chain["links"]))
+        for link in chain["links"]:
+            acc = link.get("acceptance")
+            acceptance = ("pass" if acc["passed"] else "fail") if isinstance(acc, dict) and "passed" in acc else (acc or "none")
+            lines.append(f"  {link['id']}: {link.get('status') or 'unknown'}, acceptance {acceptance}, {link['tokens'] if link.get('tokens') is not None else 'unknown'} tokens")
+        total = chain["tokens"]
+        partial = any(link.get("tokens") is None for link in chain["links"])
+        lines.append(f"  Chain total: {total if total is not None else 'unknown'} tokens" + (" (partial; unreported links)" if partial else ""))
+    return lines
+
+
 def render_markdown(report: Dict[str, Any]) -> str:
     totals = report["totals"]
     runs = report["runs"]
     lines = ["# Orchestration report", ""]
+    lines += fix_chain_lines(report)
     heading = []
     if report["title"]:
         heading.append(f"**{cell(report['title'])}**")
@@ -10320,6 +10668,7 @@ def render_brief(report: Dict[str, Any]) -> str:
     if report.get("title"):
         sub = f"{report['title']} — {sub}"
     lines = ["  ".join(head), sub]
+    lines += fix_chain_lines(report)
     for run in runs:
         for worker in run["workers"]:
             acceptance = (
@@ -10671,7 +11020,7 @@ def update_policy(args: argparse.Namespace, policy_path: Path) -> Dict[str, Any]
         )
     if args.conserve_providers is not None:
         policy["conserveProviders"] = validate_provider_list(
-            args.conserve_providers, "conserve providers", allow_empty=True
+            [p for p in args.conserve_providers if p != ""], "conserve providers", allow_empty=True
         )
     if args.max_workers is not None:
         policy["maxWorkers"] = args.max_workers
@@ -10764,6 +11113,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "--refresh-agy", action="store_true", help="list Antigravity's models now with agy models (zero tokens)"
             )
         if command == "usage":
+            information_parser.add_argument("--refresh-codex", action="store_true", help="read Codex quota with a minimal exec call")
             information_parser.add_argument(
                 "--refresh-claude", action="store_true", help="read Claude's quota now with a one-line Haiku call"
             )
@@ -10813,6 +11163,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--allow-low-quota", action="store_true", help="start workers past quota.stopAt; only after the user agrees"
     )
     run_parser.add_argument("--brief", action="store_true", help="print a compact plain-text wave summary")
+    for wave_parser in (run_parser, dry_run_parser, plan_view_parser):
+        wave_parser.add_argument("--refresh-codex", action="store_true", help="read fresh Codex quota before deciding")
+        wave_parser.add_argument("--allow-provider", action="append", default=[], choices=list(BUILTIN_PROVIDERS),
+                                 help="allow a conserved provider for this wave only; repeatable")
+    dry_run_parser.add_argument("--brief", action="store_true", help="show resolved models and efforts as text")
     fix_parser = subparsers.add_parser(
         "fix", help="send review findings back to an isolated write worker, reusing its worktree",
         epilog=RUN_EXIT_HELP,
@@ -10826,6 +11181,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fix_parser.add_argument("--allow-path", action="append", default=[], metavar="PATTERN",
                             help="also allow this path for this fix only; repeatable")
     fix_parser.add_argument("--policy", type=Path)
+    integrate_parser = subparsers.add_parser("integrate", help="apply an isolated worker's current patch to this checkout")
+    integrate_parser.add_argument("worker_id", metavar="WORKER_ID")
+    integrate_parser.add_argument("--run", type=Path, help="run directory or orchestration folder")
+    integrate_parser.add_argument("--check", action="store_true", help="only check whether the patch applies")
+    integrate_parser.add_argument("--no-mark", action="store_true", help="do not mark the worker used after applying")
     report_parser = subparsers.add_parser(
         "report", help="explain what runs did, why, and what they reported spending"
     )
@@ -10922,7 +11282,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                help="what the PreToolUse hook does when the lead edits code in a git working tree")
     policy_parser.add_argument("--provider-order", nargs="+", choices=list(BUILTIN_PROVIDERS))
     policy_parser.add_argument(
-        "--conserve-providers", nargs="*", choices=list(BUILTIN_PROVIDERS)
+        "--conserve-providers", nargs="*", choices=["", *BUILTIN_PROVIDERS]
     )
     policy_parser.add_argument("--max-workers", type=int)
     policy_parser.add_argument("--max-concurrent", type=int)
@@ -10983,6 +11343,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if args.command in ("usage", "models"):
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
+            if args.command == "usage" and args.refresh_codex and probe_codex_quota(policy_path) is None:
+                print("warning: Codex printed no fresh rate-limit information, so its quota stays unknown", file=sys.stderr)
             if args.command == "usage" and args.refresh_claude and probe_claude_quota(policy_path) is None:
                 print("warning: Claude printed no rate-limit event, so its quota stays unknown", file=sys.stderr)
             if args.command == "usage" and args.refresh_agy and probe_agy_quota(policy_path) is None:
@@ -11045,6 +11407,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "fix":
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
             return fix_worker_command(args, policy_path)
+        if args.command == "integrate":
+            return integrate_worker_command(args)
         if args.command == "new":
             if args.title is not None and args.title_option is not None:
                 raise PlanError("use either the positional title or --title, not both")
@@ -11161,8 +11525,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command in ("dry-run", "plan-view"):
             policy_path = (args.policy or default_policy_path()).expanduser().resolve()
             refresh_usage(policy_path)
+            raw = read_json(args.plan)
+            raw["allowConserved"] = list(dict.fromkeys([*raw.get("allowConserved", []), *args.allow_provider]))
+            if args.refresh_codex:
+                refresh_wave_codex(raw, policy_path, force=True)
             plan = validate_plan(
-                read_json(args.plan),
+                raw,
                 args.plan.resolve(),
                 load_policy(policy_path),
                 args.strategy,
@@ -11171,8 +11539,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             plan["workers"] = apply_quota_failover(plan["workers"], plan["policy"], policy_path)
             preview = plan_payload(plan, args.plan.resolve(), policy_path)
-            if args.command == "plan-view":
-                print(render_plan_view(preview, usage_payload(policy_path, refresh=False), args.master), end="")
+            if args.command == "plan-view" or args.brief:
+                print(render_plan_view(preview, usage_payload(policy_path, refresh=False), getattr(args, "master", None)), end="")
                 return 0
             if args.write:
                 atomic_write_json(args.write, preview)
@@ -11213,15 +11581,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "(report/status of orchestrations will not see this wave). Run 'new' or 'use' first.",
                         file=sys.stderr,
                     )
+        wave_raw = read_json(args.plan)
+        wave_raw["allowConserved"] = list(dict.fromkeys([*wave_raw.get("allowConserved", []), *args.allow_provider]))
+        if args.refresh_codex:
+            refresh_wave_codex(wave_raw, policy_path, force=True)
         if args.detach:
             print(json.dumps(detach_run(args.plan, run_dir, policy_path, args.strategy, args.allow_low_quota,
-                                        allow_strong=args.allow_strong)))
+                                        allow_strong=args.allow_strong, raw_plan=wave_raw)))
             return 0
         if args._background and sys.stdin.buffer.read(1) != b"1":
             raise PlanError("detached launcher exited before preparing the run")
         request = read_json(args.fix_request) if args.fix_request else {}
         return run_batch(args.plan, run_dir, policy_path, args.strategy, args._background, args.allow_low_quota,
-                         allow_strong=args.allow_strong, brief=args.brief, raw_plan=request.get("plan"),
+                         allow_strong=args.allow_strong, brief=args.brief, raw_plan=request.get("plan", wave_raw),
                          reuse_worktrees=request.get("reuseWorktrees"))
     except QuotaRefusal as error:
         print(f"error: {error}", file=sys.stderr)
