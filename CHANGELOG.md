@@ -3,6 +3,29 @@
 The version is the integer in `skills/alethe/SKILL.md` under `metadata.version`.
 Alethe installs and updates the skill by that number.
 
+## 40
+
+Fixes from real use (Sprint 3c CP5) and the Codex token drain diagnosis:
+
+- Diagnosis: Codex workers ran tests 8-13 times per turn (cached input was 95% of Codex volume),
+  the quota forecast under-projected waves 2.5-4x and ignored workers that died at the usage limit,
+  and a stale Codex reading let a wave start that failed in 150 s.
+- `fix`: inherits `acceptance` (plan, run plan, state, or outcome); a fix whose acceptance does not
+  run is `unverified` (exit 2), not `succeeded`; finds the worker's run on its own; `--detach`;
+  `--allow-path`; keeps `forbiddenPaths` and the original `baseCommit` across fixes and retries.
+- Refusals exit non-zero; the `cwdRoots` error names the remedy (`policy set --trust-cwd-root`);
+  the repository's own worktrees are trusted; read-only Claude reviewers run without plan mode.
+- `red_only`: a writer that stops at TDD red (only test files changed, tests failing) is resumed once.
+  Claude writers get `--allowedTools` for the acceptance command and project checks.
+- Quota: `--refresh-codex` (and an automatic refresh before Codex waves, which never refuses a wave
+  on a failed probe); forecast counts usage of failed workers and calibrates from observed percent
+  deltas; runner invariant "run only affected tests, at most twice"; dry-run shows and checks the
+  model; `--conserve-providers ""` clears the list; per-wave pin with `allowConserved` / `run --allow-provider`.
+- `integrate <worker>`: regenerates and applies the worker's patch (only the fix delta for fix
+  links), enforcing allowed, forbidden and frozen paths; `attach` copies files from outside the
+  repository into `.alethe/attach/` with ancestor containment checks.
+- `acceptance.lock` serializes acceptance runs on a shared resource; the report shows the whole fix chain.
+
 ## 39
 
 Two-level delegation (`strategy: delegate`), `review-then-audit`, and review fixes:
